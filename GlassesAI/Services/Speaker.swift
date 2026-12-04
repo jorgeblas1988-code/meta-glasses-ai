@@ -1,11 +1,16 @@
 import AVFoundation
 
-/// Text-to-speech through AVSpeechSynthesizer. It uses the app's audio session
-/// (`usesApplicationAudioSession = true`), so output follows AudioRoute's Bluetooth routing.
+/// Text-to-speech. Prefers xAI Grok voices (Ara, Eve, Rex, Sal, Leo) when that engine is
+/// selected and an xAI API key is saved; otherwise — or on timeout, network error, or a
+/// non-200 — uses AVSpeechSynthesizer. Both paths use the app audio session
+/// (`usesApplicationAudioSession` / AVAudioPlayer) so output follows AudioRoute's Bluetooth HFP
+/// routing to the glasses, including while the mic session is active.
 @MainActor
-final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
+final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
   private let synth = AVSpeechSynthesizer()
+  private var player: AVAudioPlayer?
   private var continuation: CheckedContinuation<Void, Never>?
+  private var cancelled = false
 
   override init() {
     super.init()
@@ -13,13 +18,85 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     synth.usesApplicationAudioSession = true
   }
 
-  var isSpeaking: Bool { synth.isSpeaking }
+  var isSpeaking: Bool { synth.isSpeaking || (player?.isPlaying ?? false) }
 
-  func speak(_ text: String, voiceID: String, rate: Float, localeID: String) async {
+  func speak(_ text: String, settings: AppSettings, xaiAPIKey: String?) async {
     stop()
+    cancelled = false
     let cleaned = TextCleaner.forSpeech(text)
     guard !cleaned.isEmpty else { return }
-    let utterance = AVSpeechUtterance(string: cleaned)
+
+    let key = xaiAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if settings.voiceEngine == .grok && !key.isEmpty {
+      let played = await speakWithGrok(cleaned, settings: settings, apiKey: key)
+      if cancelled || Task.isCancelled { return }
+      if played { return }
+    }
+    if cancelled || Task.isCancelled { return }
+    await speakWithIPhone(cleaned, voiceID: settings.voiceID, rate: settings.speechRate, localeID: settings.localeID)
+  }
+
+  func stop() {
+    cancelled = true
+    if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
+    if let player, player.isPlaying { player.stop() }
+    self.player = nil
+    finish()
+  }
+
+  // MARK: - Grok TTS
+
+  /// Returns true if Grok audio was used (played to the end, stopped by the user, or a later
+  /// chunk failed after some audio already played). Returns false if the first request failed,
+  /// so the caller can fall back to the iPhone voice.
+  private func speakWithGrok(_ text: String, settings: AppSettings, apiKey: String) async -> Bool {
+    let chunks = TextCleaner.chunksForTTS(text)
+    guard !chunks.isEmpty else { return true }
+    let voice = GrokVoice.resolved(settings.grokVoiceID)
+    let speed = GrokTTS.clampedSpeed(settings.grokSpeechSpeed)
+    let language = GrokTTS.language(from: settings.localeID)
+    var playedAny = false
+
+    for chunk in chunks {
+      if cancelled || Task.isCancelled { return true }
+      guard let data = await GrokTTS.synthesize(
+        text: chunk, voice: voice, speed: speed, language: language, apiKey: apiKey
+      ) else {
+        return playedAny
+      }
+      if cancelled || Task.isCancelled { return true }
+      await playAudio(data)
+      playedAny = true
+      if cancelled || Task.isCancelled { return true }
+    }
+    return true
+  }
+
+  private func playAudio(_ data: Data) async {
+    if cancelled || Task.isCancelled { return }
+    await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+      continuation = c
+      do {
+        let p = try AVAudioPlayer(data: data)
+        p.delegate = self
+        p.prepareToPlay()
+        player = p
+        if !p.play() {
+          player = nil
+          finish()
+        }
+      } catch {
+        player = nil
+        finish()
+      }
+    }
+  }
+
+  // MARK: - iPhone voice
+
+  private func speakWithIPhone(_ text: String, voiceID: String, rate: Float, localeID: String) async {
+    if cancelled || Task.isCancelled { return }
+    let utterance = AVSpeechUtterance(string: text)
     utterance.rate = min(max(rate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
     utterance.voice = Speaker.voice(id: voiceID, localeID: localeID)
     utterance.preUtteranceDelay = 0.1
@@ -27,11 +104,6 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
       continuation = c
       synth.speak(utterance)
     }
-  }
-
-  func stop() {
-    if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
-    finish()
   }
 
   private func finish() {
@@ -58,5 +130,19 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
   }
   nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
     Task { @MainActor in self.finish() }
+  }
+
+  // MARK: AVAudioPlayerDelegate
+  nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    Task { @MainActor in
+      if self.player === player { self.player = nil }
+      self.finish()
+    }
+  }
+  nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+    Task { @MainActor in
+      if self.player === player { self.player = nil }
+      self.finish()
+    }
   }
 }

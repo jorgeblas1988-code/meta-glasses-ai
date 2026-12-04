@@ -17,6 +17,9 @@ struct SettingsView: View {
   @AppStorage(Keys.playEarcon) private var playEarcon = Defaults.playEarcon
   @AppStorage(Keys.speechRate) private var speechRate = Defaults.speechRate
   @AppStorage(Keys.voiceID) private var voiceID = Defaults.voiceID
+  @AppStorage(Keys.voiceEngine) private var voiceEngineRaw = Defaults.voiceEngine
+  @AppStorage(Keys.grokVoiceID) private var grokVoiceID = Defaults.grokVoiceID
+  @AppStorage(Keys.grokSpeechSpeed) private var grokSpeechSpeed = Defaults.grokSpeechSpeed
   @AppStorage(Keys.rememberTurns) private var rememberTurns = Defaults.rememberTurns
   @AppStorage(Keys.punchListAutoStopMinutes) private var punchListAutoStopMinutes = Defaults.punchListAutoStopMinutes
 
@@ -66,16 +69,38 @@ struct SettingsView: View {
         }
 
         Section("Voice") {
-          Picker("Voice", selection: $voiceID) {
-            Text("Default").tag("")
-            ForEach(Speaker.availableVoices(localeID: localeID), id: \.identifier) { v in
-              Text("\(v.name) (\(qualityName(v.quality)))").tag(v.identifier)
-            }
+          Picker("Engine", selection: $voiceEngineRaw) {
+            ForEach(VoiceEngine.allCases) { Text($0.displayName).tag($0.rawValue) }
           }
-          VStack(alignment: .leading) {
-            Text("Speech speed")
-            Slider(value: Binding(get: { Double(speechRate) }, set: { speechRate = $0 }),
-                   in: Double(AVSpeechUtteranceMinimumSpeechRate)...Double(AVSpeechUtteranceMaximumSpeechRate))
+          .pickerStyle(.segmented)
+          if voiceEngineRaw == VoiceEngine.grok.rawValue {
+            if !hasXAIKey {
+              Text("Save an xAI API key above to use Grok's voice. Until then, replies use the iPhone voice. Grok's voice still works when ChatGPT is the selected AI, as long as the xAI key is saved.")
+                .font(.footnote).foregroundStyle(.secondary)
+            }
+            Picker("Grok voice", selection: $grokVoiceID) {
+              ForEach(GrokVoice.allCases) { Text($0.displayName).tag($0.rawValue) }
+            }
+            VStack(alignment: .leading) {
+              Text("Speech speed \(grokSpeechSpeed, specifier: "%.2f")×")
+              Slider(value: $grokSpeechSpeed, in: GrokTTS.minSpeed...GrokTTS.maxSpeed, step: 0.05)
+            }
+            Text("If the internet is down or the request times out, the app falls back to the iPhone voice. About $15 per million characters (well under a penny per reply).")
+              .font(.footnote).foregroundStyle(.secondary)
+          } else {
+            Picker("Voice", selection: $voiceID) {
+              Text("Default").tag("")
+              ForEach(Speaker.availableVoices(localeID: localeID), id: \.identifier) { v in
+                Text("\(v.name) (\(qualityName(v.quality)))").tag(v.identifier)
+              }
+            }
+            VStack(alignment: .leading) {
+              Text("Speech speed")
+              Slider(value: Binding(get: { Double(speechRate) }, set: { speechRate = $0 }),
+                     in: Double(AVSpeechUtteranceMinimumSpeechRate)...Double(AVSpeechUtteranceMaximumSpeechRate))
+            }
+            Text("Download an Enhanced or Premium voice in Settings → Accessibility → Read & Speak → Voices for better quality.")
+              .font(.footnote).foregroundStyle(.secondary)
           }
           Toggle("Beep when the wake word is heard", isOn: $playEarcon)
           Stepper("Remember last \(rememberTurns) exchanges", value: $rememberTurns, in: 0...10)
@@ -113,6 +138,8 @@ struct SettingsView: View {
   }
 
   @State private var audioRoute = ""
+
+  private var hasXAIKey: Bool { KeychainStore.hasValue(account: AIProvider.xai.keychainAccount) }
 
   private func qualityName(_ q: AVSpeechSynthesisVoiceQuality) -> String {
     switch q { case .premium: return "premium"; case .enhanced: return "enhanced"; default: return "standard" }

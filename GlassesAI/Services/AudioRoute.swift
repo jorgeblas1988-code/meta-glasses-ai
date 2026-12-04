@@ -2,7 +2,7 @@ import AVFoundation
 
 /// Configures the shared audio session so that
 ///  * the microphone is the glasses' Bluetooth HFP mic (same technique as Meta's CameraAccess sample)
-///  * spoken replies (AVSpeechSynthesizer) come out of the glasses speakers, because with an HFP
+///  * spoken replies (Grok TTS via AVAudioPlayer, or AVSpeechSynthesizer) come out of the glasses speakers, because with an HFP
 ///    input active iOS routes output to the same Bluetooth device.
 enum AudioRoute {
   enum RouteError: LocalizedError {

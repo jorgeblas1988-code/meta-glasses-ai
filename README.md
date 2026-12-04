@@ -141,7 +141,7 @@ Apple's speech recognizer dies after about a minute; the app restarts it automat
 - **AI**: `POST {base}/chat/completions` with a base64 `image_url` part. xAI = `https://api.x.ai/v1`, OpenAI =
   `https://api.openai.com/v1`; base URL, model and `reasoning_effort` are editable per provider. Short text-only memory
   (last 4 exchanges, 5-minute expiry); say "start over" to clear.
-- **Voice**: `AVSpeechSynthesizer` using the app audio session (Bluetooth HFP route) → glasses speakers.
+- **Voice**: default is **Grok TTS** (`POST https://api.x.ai/v1/tts`, Ara / Eve / Rex / Sal / Leo) when an xAI API key is saved, played with `AVAudioPlayer` on the app audio session (Bluetooth HFP route) → glasses speakers. Falls back to `AVSpeechSynthesizer` (the iPhone voice) on timeout (~6 s), network error, a missing key, or if you pick “iPhone voice” in Settings. Grok’s voice still works when ChatGPT is the selected AI, as long as the xAI key is saved.
 - **Punch list**: the same listener switches to *utterance* mode (every silence-ended phrase is a note). Controller
   context lives on the saved list. Items and JPEGs are written under the app's Documents folder. Export is a zip
   built in-app (no third-party library).
@@ -155,7 +155,7 @@ Verified (against Meta's official sources):
 - Info.plist keys (MWDAT dict, URL scheme + `metaWearablesAction` callback, background modes, Bluetooth/local-network keys,
   `external-accessory` + `com.meta.ar.wearable` for the Classic path, Hotspot/wifi-info entitlements for the Wi-Fi path).
 - Pure logic (wake word matching, request/response JSON, text cleanup, history, punch-list commands, controller/station
-  extraction, current-controller context, CSV/JSON/zip export, add/undo persistence) has **30** passing unit tests (`swift test`).
+  extraction, current-controller context, CSV/JSON/zip export, add/undo persistence, TTS chunking) has **34** passing unit tests (`swift test`).
 - All Swift files parse (`swiftc -parse`) with Swift 6.1.
 
 **NOT verified (no Mac/iPhone/glasses here, Apple frameworks can't be compiled on Linux):**

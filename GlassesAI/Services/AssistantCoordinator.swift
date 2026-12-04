@@ -343,7 +343,8 @@ final class AssistantCoordinator: ObservableObject {
   private func speak(_ text: String) async {
     state = .speaking
     do { try AudioRoute.configure(allowPhoneFallback: settings.allowPhoneMic) } catch { note(error.localizedDescription) }
-    await speaker.speak(text, voiceID: settings.voiceID, rate: settings.speechRate, localeID: settings.localeID)
+    let xaiKey = KeychainStore.get(account: AIProvider.xai.keychainAccount)
+    await speaker.speak(text, settings: settings, xaiAPIKey: xaiKey)
   }
 
   // MARK: - Punch list

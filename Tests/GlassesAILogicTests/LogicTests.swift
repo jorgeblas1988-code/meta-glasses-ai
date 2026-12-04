@@ -89,4 +89,27 @@ final class TextTests: XCTestCase {
     XCTAssertEqual(h.recent(now: t0).count, 4)
     XCTAssertEqual(h.recent(now: t0.addingTimeInterval(61)).count, 0)
   }
+
+  func testTTSChunksShortTextStaysOne() {
+    XCTAssertEqual(TextCleaner.chunksForTTS("Hello there."), ["Hello there."])
+  }
+
+  func testTTSChunksEmpty() {
+    XCTAssertEqual(TextCleaner.chunksForTTS("   "), [])
+  }
+
+  func testTTSChunksSplitsOnSentences() {
+    let a = String(repeating: "A", count: 40) + "."
+    let b = String(repeating: "B", count: 40) + "."
+    let c = String(repeating: "C", count: 20) + "."
+    let chunks = TextCleaner.chunksForTTS(a + " " + b + " " + c, maxChunk: 50, hardCap: 1000)
+    XCTAssertEqual(chunks, [a, b, c])
+  }
+
+  func testTTSHardCapTrimsAtSentence() {
+    let first = String(repeating: "A", count: 20) + "."
+    let second = String(repeating: "B", count: 40) + "."
+    let chunks = TextCleaner.chunksForTTS(first + " " + second, maxChunk: 100, hardCap: 30)
+    XCTAssertEqual(chunks, [first])
+  }
 }

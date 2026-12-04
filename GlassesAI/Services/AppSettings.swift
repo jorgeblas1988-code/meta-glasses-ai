@@ -16,6 +16,9 @@ enum Keys {
   static let playEarcon = "playEarcon"
   static let speechRate = "speechRate"
   static let voiceID = "voiceID"
+  static let voiceEngine = "voiceEngine"
+  static let grokVoiceID = "grokVoiceID"
+  static let grokSpeechSpeed = "grokSpeechSpeed"
   static let rememberTurns = "rememberTurns"
   static let punchListAutoStopMinutes = "punchListAutoStopMinutes"
 }
@@ -38,6 +41,9 @@ enum Defaults {
   static let playEarcon = true
   static let speechRate = 0.5          // AVSpeechUtteranceDefaultSpeechRate
   static let voiceID = ""
+  static let voiceEngine = VoiceEngine.grok.rawValue  // used when an xAI key is saved
+  static let grokVoiceID = GrokVoice.ara.rawValue
+  static let grokSpeechSpeed = GrokTTS.defaultSpeed
   static let rememberTurns = 4         // question/answer pairs
   static let punchListAutoStopMinutes = 60
 
@@ -47,7 +53,8 @@ enum Defaults {
       Keys.localeID: localeID, Keys.silenceTimeout: silenceTimeout, Keys.includePhoto: includePhoto,
       Keys.imageDetail: imageDetail, Keys.requireOnDevice: requireOnDevice, Keys.allowPhoneMic: allowPhoneMic,
       Keys.keepScreenAwake: keepScreenAwake, Keys.playEarcon: playEarcon, Keys.speechRate: speechRate,
-      Keys.voiceID: voiceID, Keys.rememberTurns: rememberTurns,
+      Keys.voiceID: voiceID, Keys.voiceEngine: voiceEngine, Keys.grokVoiceID: grokVoiceID,
+      Keys.grokSpeechSpeed: grokSpeechSpeed, Keys.rememberTurns: rememberTurns,
       Keys.punchListAutoStopMinutes: punchListAutoStopMinutes,
     ]
     for p in AIProvider.allCases {
@@ -81,6 +88,9 @@ struct AppSettings {
   var playEarcon: Bool
   var speechRate: Float
   var voiceID: String
+  var voiceEngine: VoiceEngine
+  var grokVoiceID: String
+  var grokSpeechSpeed: Double
   var rememberTurns: Int
   var punchListAutoStopMinutes: Int
 
@@ -99,6 +109,12 @@ struct AppSettings {
       playEarcon: d.bool(forKey: Keys.playEarcon),
       speechRate: Float(d.double(forKey: Keys.speechRate)),
       voiceID: d.string(forKey: Keys.voiceID) ?? "",
+      voiceEngine: VoiceEngine(rawValue: d.string(forKey: Keys.voiceEngine) ?? "") ?? .grok,
+      grokVoiceID: d.string(forKey: Keys.grokVoiceID) ?? Defaults.grokVoiceID,
+      grokSpeechSpeed: {
+        let v = d.double(forKey: Keys.grokSpeechSpeed)
+        return v == 0 ? Defaults.grokSpeechSpeed : v
+      }(),
       rememberTurns: d.integer(forKey: Keys.rememberTurns),
       punchListAutoStopMinutes: {
         let v = d.integer(forKey: Keys.punchListAutoStopMinutes)
