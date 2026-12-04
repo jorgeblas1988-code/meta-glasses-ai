@@ -37,10 +37,10 @@ public enum TextCleaner {
     if text.count <= maxChunk { return [text] }
 
     var chunks: [String] = []
-    var remaining = Substring(text)
+    var remaining = text
     while !remaining.isEmpty {
       if remaining.count <= maxChunk {
-        let last = String(remaining).trimmingCharacters(in: .whitespacesAndNewlines)
+        let last = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
         if !last.isEmpty { chunks.append(last) }
         break
       }
@@ -55,9 +55,9 @@ public enum TextCleaner {
         chunk = remaining[..<end].trimmingCharacters(in: .whitespacesAndNewlines)
         next = end
       }
-      if !chunk.isEmpty { chunks.append(String(chunk)) }
+      if !chunk.isEmpty { chunks.append(chunk) }
       if next >= remaining.endIndex { break }
-      remaining = remaining[next...].trimmingCharacters(in: .whitespacesAndNewlines)
+      remaining = String(remaining[next...]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
     return chunks.filter { !$0.isEmpty }
   }
