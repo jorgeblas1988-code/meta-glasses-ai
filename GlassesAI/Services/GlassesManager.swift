@@ -30,6 +30,12 @@ final class GlassesManager: ObservableObject {
   private let streamTokens = ListenerTokenBag()
   private var tasks: [Task<Void, Never>] = []
   private let frames = FrameStore()
+  private var streamFailed = false
+  private var captureStartedAt = Date()
+
+  /// One-line camera diagnostics for the Activity log (start / state / first frame / errors).
+  var onDiagnostic: ((String) -> Void)?
+  private func diag(_ text: String) { onDiagnostic?(text) }
 
   init() {
     wearables = Wearables.shared
@@ -167,27 +173,41 @@ final class GlassesManager: ObservableObject {
   }
 
   private func handle(sessionError error: DeviceSessionError) {
-    if error == .datAppOnTheGlassesUpdateRequired { needsGlassesAppUpdate = true }
-    lastError = error.localizedDescription
+    if error == .datAppOnTheGlassesUpdateRequired {
+      needsGlassesAppUpdate = true
+      lastError = error.localizedDescription     // the user has to act on this one
+    } else {
+      // Everything else is logged, not shown as a modal alert — the app carries on (without a photo).
+      diag("Glasses session error: \(error.localizedDescription)")
+    }
   }
 
   // MARK: - Camera capture (on demand)
 
-  /// Starts a short-lived camera stream. Call when the wake word is heard; the stream keeps the
-  /// freshest frame while the user asks their question.
-  func beginCapture() async {
+  /// Starts a short-lived camera stream. Call ONLY while the microphone / speech recognition is stopped
+  /// (the Bluetooth Classic stream and the HFP mic share the link and starve each other).
+  func beginCapture(sessionTimeout: TimeInterval = 6) async {
     frames.clear()
-    guard await ensureSession() else { return }
-    guard camera == nil, let session = deviceSession, session.state == .started else { return }
+    streamFailed = false
+    captureStartedAt = Date()
+    diag("Camera: starting stream")
+    guard await ensureSession(timeout: sessionTimeout) else {
+      diag("Camera: glasses session not ready after \(Int(sessionTimeout)) s — continuing without a photo")
+      return
+    }
+    guard camera == nil, let session = deviceSession, session.state == .started else {
+      diag("Camera: a camera is already attached or the session isn't started — continuing without a photo")
+      return
+    }
     if cameraPermissionGranted != true {
-      guard await ensureCameraPermission() else { return }
+      guard await ensureCameraPermission() else { diag("Camera: permission not granted"); return }
     }
     // .raw frames decode straight to UIImage. .medium = 504x896. 7 fps is plenty for a still look
     // and keeps the (Bluetooth/Wi-Fi) link light. Valid frame rates: 2, 7, 15, 24, 30.
     let config = StreamConfiguration(videoCodec: .raw, resolution: .medium, frameRate: 7)
     do {
       guard let cam = try session.addCamera(config: config) else {
-        lastError = "Couldn't create the glasses camera."
+        diag("Camera: couldn't create the glasses camera")
         return
       }
       camera = cam
@@ -196,25 +216,32 @@ final class GlassesManager: ObservableObject {
       cam.stream.start()
     } catch {
       camera = nil
-      lastError = error.localizedDescription
+      diag("Camera: couldn't start — \(error.localizedDescription)")
     }
   }
 
   /// Stops the stream and returns the most recent frame as JPEG (nil if no frame arrived).
   /// If the stream was started moments ago, waits briefly for the first frame.
-  func endCapture(waitForFirstFrame: TimeInterval = 2.0) async -> Data? {
+  func endCapture(waitForFirstFrame: TimeInterval = 4.0) async -> Data? {
     if camera != nil, frames.latest() == nil {
       let deadline = Date().addingTimeInterval(waitForFirstFrame)
-      while frames.latest() == nil, Date() < deadline, camera != nil {
+      while frames.latest() == nil, Date() < deadline, camera != nil, !streamFailed {
         try? await Task.sleep(nanoseconds: 100_000_000)
       }
     }
     let jpeg = frames.latest()
+    let took = String(format: "%.1f", Date().timeIntervalSince(captureStartedAt))
+    if let jpeg {
+      diag("Camera: frame received (\(jpeg.count / 1024) KB) \(took) s after start; stopping stream")
+    } else {
+      diag("Camera: no frame after \(took) s\(streamFailed ? " (stream error)" : ""); stopping stream")
+    }
     stopCamera()
     return jpeg
   }
 
   func stopCamera() {
+    if camera != nil { diag("Camera: stream stopped") }
     camera?.stop()   // cascades to the stream and detaches the camera so addCamera() can run again
     camera = nil
     streamTokens.clear()
@@ -224,7 +251,10 @@ final class GlassesManager: ObservableObject {
   private func listen(to stream: MWDATCamera.Stream) {
     let frames = self.frames
     stream.statePublisher.listen { [weak self] state in
-      Task { @MainActor in self?.streamState = state }
+      Task { @MainActor in
+        self?.streamState = state
+        self?.diag("Camera: stream state → \(state)")
+      }
     }.store(in: streamTokens)
 
     // Runs off the main thread; convert to JPEG at most ~3x/second.
@@ -235,8 +265,16 @@ final class GlassesManager: ObservableObject {
     }.store(in: streamTokens)
 
     stream.errorPublisher.listen { [weak self] error in
-      Task { @MainActor in self?.lastError = error.localizedDescription }
+      Task { @MainActor in self?.handle(streamError: error) }
     }.store(in: streamTokens)
+  }
+
+  /// "Critical error, the stream should end" and friends: log it, stop the stream, carry on without a photo.
+  /// (No modal alert — the app keeps listening.)
+  private func handle(streamError error: Error) {
+    streamFailed = true
+    diag("Camera stream error: \(error.localizedDescription) — stopping the stream, continuing without a photo")
+    stopCamera()
   }
 
   var latestPreview: UIImage? { frames.latestPreview() }

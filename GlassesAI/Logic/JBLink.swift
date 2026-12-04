@@ -119,16 +119,22 @@ public enum AssistantIntent {
   /// If the utterance is a "tell/ask JB" command, returns the message text (which may be empty).
   public static func tellJBText(from utterance: String) -> String? {
     let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
-    // Case and accents are folded locale-neutrally; the drop below needs the same character count.
-    let folded = trimmed.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
-    let lower = folded.count == trimmed.count ? folded : trimmed.lowercased()
-    for p in tellPrefixes.sorted(by: { $0.count > $1.count }) {
-      guard lower.hasPrefix(p) else { continue }
-      let after = trimmed.dropFirst(p.count).trimmingCharacters(in: .whitespacesAndNewlines)
-      if after.hasPrefix(",") {
-        return String(after.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+    // Try the text as spoken, then without stray leading words ("uh, dile a JB…", "a tell JB…").
+    var attempts = [trimmed]
+    let denoised = CommandNoise.strip(trimmed)
+    if denoised != trimmed, !denoised.isEmpty { attempts.append(denoised) }
+    for text in attempts {
+      // Case and accents are folded locale-neutrally; the drop below needs the same character count.
+      let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+      let lower = folded.count == text.count ? folded : text.lowercased()
+      for p in tellPrefixes.sorted(by: { $0.count > $1.count }) {
+        guard lower.hasPrefix(p) else { continue }
+        let after = text.dropFirst(p.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        if after.hasPrefix(",") {
+          return String(after.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return after
       }
-      return after
     }
     return nil
   }

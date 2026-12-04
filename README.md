@@ -151,6 +151,12 @@ Apple's speech recognizer dies after about a minute; the app restarts it automat
   up; an `AVAudioEngineConfigurationChange` / route change rebuilds the tap and keeps the question going; a flaky
   recognizer in dual mode is dropped instead of stopping. The Activity log (🔎 lines) records which recognizer ended,
   with which error code, and why a question or wake ended.
+- **Camera ordering (v1.1.5)**: the glasses camera is never on while the mic is listening (the Bluetooth Classic stream
+  starves the HFP mic). The question is captured first; then, with the mic paused, a photo is taken only if the
+  question is visual (“what am I looking at”, “qué es esto”, “read this”, “add issue”…), for punch-list items, or when
+  Settings → “Always include a photo” is on: start stream → first frame (≤ 4 s) → stop stream → AI → listen again.
+  Stream errors (“Critical error, the stream should end”) are logged (🔎) and never shown as a modal alert.
+  A rejected API key shows “xAI key rejected - paste a new key in Settings” and is spoken once.
 - **Interruptions**: a phone call or Siri pauses listening, stops TTS, and keeps the punch list; in-progress notes are
   saved immediately. When the call ends, the app resumes and says “Back on, controller X”.
 - **Send to JB**: optional webhook + private GitHub inbox (`jorgeblas1988-code/glasses-ai-inbox` by default). Config
@@ -179,7 +185,7 @@ Verified (against Meta's official sources):
   `external-accessory` + `com.meta.ar.wearable` for the Classic path, Hotspot/wifi-info entitlements for the Wi-Fi path).
 - Pure logic (wake word matching, request/response JSON, text cleanup, history, punch-list commands, controller/station
   extraction, current-controller context, CSV/JSON/zip export, add/undo persistence, TTS chunking,
-  Hey JB matching, Send-to-JB config/intents/replies, site/done commands) has **85** passing unit tests (`swift test`).
+  Hey JB matching, Send-to-JB config/intents/replies, site/done commands) has **96** passing unit tests (`swift test`).
 - All Swift files parse (`swiftc -parse`) with Swift 6.1.
 
 **NOT verified (no Mac/iPhone/glasses here, Apple frameworks can't be compiled on Linux):**

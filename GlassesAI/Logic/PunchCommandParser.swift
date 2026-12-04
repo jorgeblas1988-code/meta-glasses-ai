@@ -22,10 +22,23 @@ public enum PunchCommandParser {
     "begin a punch list",
     "begin the punch list",
     "open punch list",
-    // Spanish
-    "iniciar punch list", "empezar punch list", "comenzar punch list",
-    "iniciar lista de pendientes", "empezar lista de pendientes", "comenzar lista de pendientes",
-  ]
+  ] + generatedStartPhrases
+
+  /// English: start/begin/open + (a|the|my|new) punch list. Spanish: iniciar/empezar/comenzar + (la|una)? lista (de pendientes) / punch list.
+  static let generatedStartPhrases: [String] = {
+    let enVerbs = ["start", "begin", "open"]
+    let enObjects = ["punch list", "a punch list", "the punch list", "my punch list", "a new punch list", "new punch list", "punchlist"]
+    let esVerbs = ["iniciar", "inicia", "empezar", "empieza", "comenzar", "comienza"]
+    let esObjects = [
+      "lista", "la lista", "una lista", "nueva lista", "una nueva lista",
+      "lista de pendientes", "la lista de pendientes", "una lista de pendientes",
+      "punch list", "el punch list", "un punch list", "la punch list", "una punch list",
+    ]
+    var out: [String] = []
+    for v in enVerbs { for o in enObjects { out.append("\(v) \(o)") } }
+    for v in esVerbs { for o in esObjects { out.append("\(v) \(o)") } }
+    return out
+  }()
 
   public static let stopPhrases = [
     "stop punch list",
@@ -91,15 +104,25 @@ public enum PunchCommandParser {
   public static func classify(_ utterance: String) -> PunchVoiceCommand {
     let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
     let core = stripLeadingFillers(trimmed)
+    // Commands also survive a stray leading word ("a start the punch list", "uh listo", "hey JB done").
+    // The item text below keeps the original words.
+    let cmd = stripLeadingFillers(CommandNoise.strip(trimmed))
+    let cmdFolded = normalize(cmd)
     let folded = normalize(core)
 
-    if let rest = suffix(of: folded, afterAny: startPhrases.map(normalize)) {
-      let title = PunchItem.cleanTag(rest)
-      return .start(title: title)
+    for (text, f) in [(cmd, cmdFolded), (core, folded)] where !f.isEmpty {
+      if let rest = suffix(of: f, afterAny: startPhrases.map(normalize)) {
+        return .start(title: PunchItem.cleanTag(rest))
+      }
+      if matchesWhole(f, anyOf: stopPhrases) { return .stop }
+      if matchesWhole(f, anyOf: donePhrases) { return .done }
+      if matchesWhole(f, anyOf: undoPhrases) { return .undoLast }
+      if text == cmd, text != core {
+        // Site / controller commands only after noise was actually stripped from the front.
+        if let site = siteName(in: text, folded: f) { return .setSite(site) }
+        if let name = controllerOnlyName(in: text, folded: f) { return .setController(name) }
+      }
     }
-    if matchesWhole(folded, anyOf: stopPhrases) { return .stop }
-    if matchesWhole(folded, anyOf: donePhrases) { return .done }
-    if matchesWhole(folded, anyOf: undoPhrases) { return .undoLast }
     if let site = siteName(in: core, folded: folded) { return .setSite(site) }
     if let name = controllerOnlyName(in: core, folded: folded) { return .setController(name) }
     return .item(core.isEmpty ? trimmed : core)
@@ -107,8 +130,12 @@ public enum PunchCommandParser {
 
   /// True if `transcript` contains a start-punch-list phrase (used while still in wake-word mode).
   public static func containsStartPhrase(_ transcript: String) -> Bool {
-    let folded = normalize(stripLeadingFillers(transcript))
-    return startPhrases.map(normalize).contains { folded == $0 || folded.hasPrefix($0 + " ") || folded.contains(" " + $0) }
+    let phrases = startPhrases.map(normalize)
+    for t in [stripLeadingFillers(CommandNoise.strip(transcript)), stripLeadingFillers(transcript)] {
+      let folded = normalize(t)
+      if phrases.contains(where: { folded == $0 || folded.hasPrefix($0 + " ") || folded.contains(" " + $0) }) { return true }
+    }
+    return false
   }
 
   // MARK: - Internals

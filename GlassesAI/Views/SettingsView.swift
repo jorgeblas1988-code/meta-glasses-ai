@@ -11,6 +11,7 @@ struct SettingsView: View {
   @AppStorage(Keys.localeID) private var localeID = Defaults.localeID
   @AppStorage(Keys.silenceTimeout) private var silenceTimeout = Defaults.silenceTimeout
   @AppStorage(Keys.includePhoto) private var includePhoto = Defaults.includePhoto
+  @AppStorage(Keys.alwaysIncludePhoto) private var alwaysIncludePhoto = Defaults.alwaysIncludePhoto
   @AppStorage(Keys.imageDetail) private var imageDetail = Defaults.imageDetail
   @AppStorage(Keys.requireOnDevice) private var requireOnDevice = Defaults.requireOnDevice
   @AppStorage(Keys.allowPhoneMic) private var allowPhoneMic = Defaults.allowPhoneMic
@@ -71,7 +72,12 @@ struct SettingsView: View {
         }
 
         Section("Camera") {
-          Toggle("Attach a glasses photo to each question", isOn: $includePhoto)
+          Toggle("Use the glasses camera", isOn: $includePhoto)
+          if includePhoto {
+            Toggle("Always include a photo", isOn: $alwaysIncludePhoto)
+            Text("The photo is taken AFTER you finish speaking (the mic is paused, so the camera never competes with listening). By default it is only taken when the question is about what you're looking at (“what am I looking at”, “qué es esto”, “read this”…) and for punch-list items. Turn this on to attach one to every question.")
+              .font(.footnote).foregroundStyle(.secondary)
+          }
           Picker("Image detail", selection: $imageDetail) {
             Text("auto").tag("auto"); Text("low (faster)").tag("low"); Text("high (reads small text)").tag("high")
           }

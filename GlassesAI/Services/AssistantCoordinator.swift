@@ -33,6 +33,7 @@ final class AssistantCoordinator: ObservableObject {
     var isRunning: Bool {
       switch self { case .off, .failed: return false; default: return true }
     }
+    var isFailed: Bool { if case .failed = self { return true }; return false }
   }
 
   struct LogEntry: Identifiable {
@@ -48,6 +49,8 @@ final class AssistantCoordinator: ObservableObject {
   @Published private(set) var log: [LogEntry] = []
   /// Shown after the status, e.g. "English only — Spanish recognizer couldn't start". nil when all is well.
   @Published private(set) var listenerNotice: String?
+  /// "xAI key rejected - paste a new key in Settings" while the saved key is being refused.
+  @Published private(set) var keyNotice: String?
 
   @Published private(set) var punchListActive = false
   @Published private(set) var currentList: PunchList?
@@ -71,6 +74,7 @@ final class AssistantCoordinator: ObservableObject {
   private var audioInterrupted = false
   private var audioObservers: [NSObjectProtocol] = []
   private var lastQuestionLanguage: String?
+  private var rejectedKeyFingerprint: Int?
 
   init(glasses: GlassesManager) {
     self.glasses = glasses
@@ -78,6 +82,7 @@ final class AssistantCoordinator: ObservableObject {
     listener.onWakeCancelled = { [weak self] in self?.wakeCancelled() }
     listener.onQuestion = { [weak self] q in self?.questionHeard(q) }
     listener.onProblem = { [weak self] msg in self?.fail(msg) }
+    glasses.onDiagnostic = { [weak self] msg in self?.note("🔎 \(msg)") }
     listener.onDiagnostic = { [weak self] msg in self?.note("🔎 \(msg)") }
     listener.onNotice = { [weak self] msg in
       guard let self else { return }
@@ -91,7 +96,8 @@ final class AssistantCoordinator: ObservableObject {
   }
 
   var statusLabel: String {
-    let base = baseStatusLabel
+    var base = baseStatusLabel
+    if let k = keyNotice, !state.isFailed { base += " — \(k)" }
     if let n = listenerNotice, state == .listening || state == .heardWake { return "\(base) — \(n)" }
     return base
   }
@@ -199,7 +205,6 @@ final class AssistantCoordinator: ObservableObject {
       settings = AppSettings.load()
       sessionTask = Task {
         if state == .listening { listener.stop() }
-        if settings.includePhoto { await glasses.beginCapture(); captureStarted = true }
         await handlePunchUtterance(q)
       }
       return
@@ -209,7 +214,6 @@ final class AssistantCoordinator: ObservableObject {
     resumeListening = (state == .listening)
     sessionTask = Task {
       if state == .listening { listener.stop() }
-      if settings.includePhoto { await glasses.beginCapture() }
       await answer(question: q)
     }
   }
@@ -281,13 +285,11 @@ final class AssistantCoordinator: ObservableObject {
   }
 
   private func wakeHeard() {
-    note("🔎 Wake heard — capturing the question (camera \(settings.includePhoto ? "starting" : "off"))")
+    // The camera is NOT started here: a Bluetooth Classic stream starves the glasses' HFP mic, so the
+    // question is captured first with the mic untouched. The photo (if wanted) is taken after the question ends.
+    note("🔎 Wake heard — capturing the question (camera stays off while listening)")
     state = .heardWake
     if settings.playEarcon { AudioServicesPlaySystemSound(1113) }
-    if settings.includePhoto {
-      captureStarted = true
-      Task { await glasses.beginCapture() }
-    }
   }
 
   private func wakeCancelled() {
@@ -336,26 +338,22 @@ final class AssistantCoordinator: ObservableObject {
     }
 
     if let msg = AssistantIntent.tellJBText(from: question) {
-      if settings.includePhoto, captureStarted || glasses.streamState != .stopped { _ = await glasses.endCapture() }
-      captureStarted = false
       await sendToJBAndResume(msg.isEmpty ? question : msg)
       return
     }
     if settings.sendNonTrivialToJB, AssistantIntent.isNonTrivial(question) {
-      if settings.includePhoto, captureStarted || glasses.streamState != .stopped { _ = await glasses.endCapture() }
-      captureStarted = false
       await sendToJBAndResume(question)
       return
     }
 
-    // Grab the frame FIRST and stop the camera, so (in Wi-Fi mode) the phone leaves the glasses'
-    // hotspot and regains its normal internet before the API call.
+    // The mic is already stopped. Take the photo now (only when the question is about what the user sees,
+    // or "Always include a photo" is on), stop the camera, THEN call the AI.
     var jpeg: Data?
-    if settings.includePhoto, captureStarted || glasses.streamState != .stopped {
-      jpeg = await glasses.endCapture()
-      if jpeg == nil { note("No camera frame arrived - asking without a photo.") }
+    if settings.includePhoto, settings.alwaysIncludePhoto || PhotoCue.needsPhoto(question) {
+      jpeg = await grabPhoto(reason: "question needs a photo")
+    } else if settings.includePhoto {
+      note("🔎 Camera: skipped — the question doesn't look like it needs a photo")
     }
-    captureStarted = false
     if let jpeg, let img = UIImage(data: jpeg) { lastImage = img }
 
     history.maxTurns = max(0, settings.rememberTurns * 2)
@@ -372,12 +370,51 @@ final class AssistantCoordinator: ObservableObject {
       lastAnswer = answer
       note("\(cfg.provider.shortName): \(answer)")
       if history.maxTurns > 0 { history.add(question: question, answer: answer) }
+      keyNotice = nil
+      rejectedKeyFingerprint = nil
       await speakAndResume(answer)
     } catch {
+      if await handleKeyRejection(error, provider: cfg.provider) { return }
       note("Error: \(error.localizedDescription)")
       lastAnswer = error.localizedDescription
       await speakAndResume("Sorry, I couldn't get an answer. \(shortSpokenError(error))")
     }
+  }
+
+  /// A rejected key ("Incorrect API key", 401/403): show one clear status line and speak a short message
+  /// once per key — never the raw error. Returns true when it handled the error (and resumed listening).
+  private func handleKeyRejection(_ error: Error, provider: AIProvider) async -> Bool {
+    guard let e = error as? ChatClientError, case .http(let status, let message) = e,
+          APIKeyProblem.isKeyRejection(status: status, message: message) else { return false }
+    let name = provider.shortName
+    let line = APIKeyProblem.statusLine(provider: name)
+    keyNotice = line
+    lastAnswer = line
+    note("🔎 \(name) API returned HTTP \(status): key rejected — \(line)")
+    let fingerprint = (KeychainStore.get(account: provider.keychainAccount) ?? "").hashValue
+    if fingerprint != rejectedKeyFingerprint {
+      rejectedKeyFingerprint = fingerprint
+      await speakAndResume(APIKeyProblem.spokenLine(provider: name))
+    } else {
+      await speakAndResume("")     // already told them for this key; just keep listening
+    }
+    return true
+  }
+
+  /// Starts the glasses camera, waits up to ~4 s for the first frame, stops it. Only ever runs with the
+  /// microphone / speech recognition stopped (they starve each other on the Bluetooth link).
+  private func grabPhoto(reason: String) async -> Data? {
+    if listener.phase != .stopped { listener.stop() }
+    guard glasses.isRegistered else {
+      note("🔎 Camera: skipped — glasses aren't connected via Meta AI")
+      return nil
+    }
+    let t0 = Date()
+    note("🔎 Camera: grabbing a photo (\(reason)), mic paused")
+    await glasses.beginCapture()
+    let jpeg = await glasses.endCapture(waitForFirstFrame: 4.0)
+    note("🔎 Camera: done in \(String(format: "%.1f", Date().timeIntervalSince(t0))) s — \(jpeg == nil ? "continuing without a photo" : "photo attached")")
+    return jpeg
   }
 
   private func shortSpokenError(_ error: Error) -> String {
@@ -505,12 +542,12 @@ final class AssistantCoordinator: ObservableObject {
 
   private func capturePunchItem(_ transcript: String) async {
     state = .thinking
+    // Description first (already spoken, mic paused), THEN the photo.
     var jpeg: Data?
-    if settings.includePhoto, captureStarted || glasses.streamState != .stopped {
-      jpeg = await glasses.endCapture()
+    if settings.includePhoto {
+      jpeg = await grabPhoto(reason: "punch-list item")
       if jpeg == nil { note("No camera frame arrived - saving the item without a photo.") }
     }
-    captureStarted = false
     if let jpeg, let img = UIImage(data: jpeg) { lastImage = img }
 
     guard var list = currentList else {
@@ -544,8 +581,14 @@ final class AssistantCoordinator: ObservableObject {
         }
       } catch {
         extraction = PunchFieldParser.parseTranscript(transcript)
-        aiError = error.localizedDescription
-        note("AI failed, saved raw note: \(error.localizedDescription)")
+        if let e = error as? ChatClientError, case .http(let st, let msg) = e, APIKeyProblem.isKeyRejection(status: st, message: msg) {
+          keyNotice = APIKeyProblem.statusLine(provider: cfg.provider.shortName)
+          aiError = keyNotice
+          note("🔎 \(cfg.provider.shortName) key rejected (HTTP \(st)) — saved the raw note; details can be filled in later")
+        } else {
+          aiError = error.localizedDescription
+          note("AI failed, saved raw note: \(error.localizedDescription)")
+        }
       }
     }
 

@@ -12,6 +12,7 @@ enum Keys {
   static let localeID = "localeID"
   static let silenceTimeout = "silenceTimeout"
   static let includePhoto = "includePhoto"
+  static let alwaysIncludePhoto = "alwaysIncludePhoto"
   static let imageDetail = "imageDetail"
   static let requireOnDevice = "requireOnDevice"
   static let allowPhoneMic = "allowPhoneMic"
@@ -42,6 +43,7 @@ enum Defaults {
   static let localeID = ListeningLanguage.bilingualID
   static let silenceTimeout = 1.8
   static let includePhoto = true
+  static let alwaysIncludePhoto = false   // false: only take a photo when the question is about what the user sees
   static let imageDetail = "auto"
   static let requireOnDevice = true
   static let allowPhoneMic = false
@@ -60,7 +62,7 @@ enum Defaults {
       Keys.provider: provider, Keys.wakePhrase: wakePhrase, Keys.requireWakePhrase: requireWakePhrase,
       Keys.jbWebhookURL: jbWebhookURL, Keys.sendNonTrivialToJB: sendNonTrivialToJB,
       Keys.systemPrompt: systemPrompt,
-      Keys.localeID: localeID, Keys.silenceTimeout: silenceTimeout, Keys.includePhoto: includePhoto,
+      Keys.localeID: localeID, Keys.silenceTimeout: silenceTimeout, Keys.includePhoto: includePhoto, Keys.alwaysIncludePhoto: alwaysIncludePhoto,
       Keys.imageDetail: imageDetail, Keys.requireOnDevice: requireOnDevice, Keys.allowPhoneMic: allowPhoneMic,
       Keys.keepScreenAwake: keepScreenAwake, Keys.playEarcon: playEarcon, Keys.speechRate: speechRate,
       Keys.voiceID: voiceID, Keys.voiceEngine: voiceEngine, Keys.grokVoiceID: grokVoiceID,
@@ -105,6 +107,7 @@ struct AppSettings {
   var localeID: String
   var silenceTimeout: Double
   var includePhoto: Bool
+  var alwaysIncludePhoto: Bool
   var imageDetail: String
   var requireOnDevice: Bool
   var allowPhoneMic: Bool
@@ -129,6 +132,7 @@ struct AppSettings {
       localeID: d.string(forKey: Keys.localeID) ?? Defaults.localeID,
       silenceTimeout: d.double(forKey: Keys.silenceTimeout),
       includePhoto: d.bool(forKey: Keys.includePhoto),
+      alwaysIncludePhoto: d.bool(forKey: Keys.alwaysIncludePhoto),
       imageDetail: d.string(forKey: Keys.imageDetail) ?? Defaults.imageDetail,
       requireOnDevice: d.bool(forKey: Keys.requireOnDevice),
       allowPhoneMic: d.bool(forKey: Keys.allowPhoneMic),
