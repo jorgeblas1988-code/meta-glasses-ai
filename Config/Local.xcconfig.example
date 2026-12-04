@@ -1,0 +1,7 @@
+// Copy to Config/Local.xcconfig (git-ignored) and edit.
+BUNDLE_ID_BASE = com.yourname.glassesai
+// Only needed for release channels / non-Developer-Mode (from wearables.developer.meta.com > your project):
+// META_APP_ID = 1234567890123456
+// CLIENT_TOKEN = AR|....
+// Your Apple Team ID (paid or free personal team), if you build/sign on the Mac:
+// DEVELOPMENT_TEAM = ABCDE12345

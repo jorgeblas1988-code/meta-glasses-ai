@@ -1,0 +1,80 @@
+# XcodeGen spec - run `xcodegen generate` on the Mac to create GlassesAI.xcodeproj.
+# Two app targets share all source files:
+#   GlassesAIFree  -> Bluetooth Classic camera stream. NO restricted entitlements, so it can be
+#                     signed with a FREE Apple ID (sideload with Sideloadly/AltStore, 7-day re-sign).
+#   GlassesAI      -> Wi-Fi camera stream (faster/higher res). Needs Hotspot Configuration +
+#                     Access Wi-Fi Information entitlements => PAID Apple Developer Program team.
+name: GlassesAI
+options:
+  bundleIdPrefix: com.jorgeblas
+  deploymentTarget:
+    iOS: "17.2"
+  createIntermediateGroups: true
+  developmentLanguage: en
+  xcodeVersion: "26.4"
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+packages:
+  MetaWearablesDAT:
+    url: https://github.com/meta/meta-wearables-dat-ios
+    exactVersion: 1.1.0
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.2"
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  GlassesAIFree:
+    type: application
+    platform: iOS
+    sources:
+      - path: GlassesAI
+    dependencies:
+      - package: MetaWearablesDAT
+        product: MWDATCore
+      - package: MetaWearablesDAT
+        product: MWDATCamera
+    settings:
+      base:
+        PRODUCT_NAME: GlassesAIFree
+        PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_BASE)
+        INFOPLIST_FILE: Config/Info-Classic.plist
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) STREAM_CLASSIC"
+  GlassesAI:
+    type: application
+    platform: iOS
+    sources:
+      - path: GlassesAI
+    dependencies:
+      - package: MetaWearablesDAT
+        product: MWDATCore
+      - package: MetaWearablesDAT
+        product: MWDATCamera
+    settings:
+      base:
+        PRODUCT_NAME: GlassesAI
+        PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_BASE)
+        INFOPLIST_FILE: Config/Info-WiFi.plist
+        CODE_SIGN_ENTITLEMENTS: Config/GlassesAI-WiFi.entitlements
+schemes:
+  GlassesAIFree:
+    build:
+      targets:
+        GlassesAIFree: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+  GlassesAI:
+    build:
+      targets:
+        GlassesAI: all
+    run:
+      config: Debug
+    archive:
+      config: Release

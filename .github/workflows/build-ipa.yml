@@ -1,0 +1,25 @@
+# Free alternative to renting a Mac: GitHub-hosted macOS runner (macos-26 has Xcode 26.4.x).
+# Public repositories: free. Private: ~$0.062/min of macOS runner time (about $1 per build).
+# Run it from the repo's Actions tab ("Run workflow"), then download the artifact.
+name: Build unsigned IPA
+on:
+  workflow_dispatch:
+    inputs:
+      scheme:
+        description: "GlassesAIFree (Bluetooth Classic, free Apple ID) or GlassesAI (Wi-Fi, paid team)"
+        default: GlassesAIFree
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 26.4
+        run: sudo xcode-select -s /Applications/Xcode_26.4.app && xcodebuild -version
+      - name: Build unsigned IPA
+        run: ./scripts/build-ipa.sh "${{ github.event.inputs.scheme }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.inputs.scheme }}-unsigned-ipa
+          path: "*.ipa"
+          retention-days: 14

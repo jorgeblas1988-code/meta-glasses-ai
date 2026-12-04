@@ -1,0 +1,182 @@
+# Glasses AI — a Grok / ChatGPT voice assistant for Meta glasses (iPhone)
+
+Say your own wake word (default **"hey glasses"**) → the app grabs what the glasses camera sees → sends the
+photo + your spoken question to **Grok (xAI)** or **ChatGPT (OpenAI)** → speaks the answer through the glasses'
+speakers. Switch between the two AIs in the app at any time; both API keys live in the iOS Keychain.
+
+**Punch List mode** is a hands-free walk-through for field notes: start it by voice (“start punch list”) or with the
+button, then just describe each problem (no wake word). Each utterance becomes a photo + controller, station and
+description, saved on the phone for later manual entry into the existing punch-list site
+(https://app.nisshoca.com — this app does **not** log in or upload). Export a zip (CSV, JSON, photos) when you're done.
+
+Built on Meta's **Wearables Device Access Toolkit (DAT) 1.1.0** (Swift package
+`https://github.com/meta/meta-wearables-dat-ios`, needs iOS 17.2+ and **Xcode 26.4+**).
+
+> **Status: written and logic-tested, but NOT yet compiled or run on a device.** See [What is and isn't verified](#what-is-and-isnt-verified).
+
+---
+
+## 0. Does the toolkit support the "Meta Adventurer" glasses?
+
+**Yes, according to Meta's current docs (checked Dec 3 2026) — with caveats.**
+- The Adventurer is part of Meta's **"Meta glasses"** line (launched June 23 2026; Adventurer variant $249).
+- Meta's *Setup* page (updated Dec 2 2026) lists supported hardware as: Ray-Ban Meta Gen 1/2, Ray-Ban Meta Optics,
+  **Meta glasses**, Meta Ray-Ban Display, Oakley Meta HSTN, Oakley Meta Vanguard. The iOS SDK 1.1 has
+  `DeviceType.metaGlasses` and a `.metaGlasses` mock model.
+- *Version Dependencies* (updated Nov 27 2026): SDK 1.1.0 needs **Meta AI app V292** and **"Meta glasses" firmware V130**.
+  (Check: Meta AI app → Devices → your glasses → gear → General → About → Version.)
+- The docs never say the word "Adventurer" — it's supported because it *is* a "Meta glasses" model. Developers on
+  GitHub have run the SDK on Adventurer hardware (older SDK 0.9; some registration/session troubleshooting threads exist).
+  The app's main screen shows each device's `deviceType` so you can confirm it reads `metaGlasses`.
+- The camera on glasses: capture = low-res video frames (up to 720×1280), not the 12 MP stills.
+
+## 1. Accounts / things Jorge must set up himself (nobody else can do these)
+
+| What | Why | Cost |
+|---|---|---|
+| **Meta Wearables Developer Center account** — https://wearables.developer.meta.com (sign in with a Meta account, accept the Acceptable Use Policy, create an organization) | Required to use Developer Mode | free |
+| **Identity verification (IDV)** in that portal: Team → Verification → "Verify my identity" (Persona: government photo ID + live selfie), then **designate your Meta account as the test account**. **Mandatory from Dec 9 2026** before Developer Mode can be enabled. | Meta's rule: https://wearables.developer.meta.com/docs/develop/verification/ | free |
+| **Developer Mode** in the Meta AI app on the iPhone: Settings → App Info → tap the **App version 5×** → toggle Developer Mode → Enable | Lets an unpublished app register with the glasses | free |
+| **Apple ID** (free is fine for the sideload route) | Sideloadly signs the app with it | free |
+| **xAI API key** (https://console.x.ai) and/or **OpenAI API key** (https://platform.openai.com/api-keys), with credit on the account | The AI calls cost pennies; keys are typed into the app, never into this repo | pay-as-you-go |
+| **GitHub account** (only if using the free GitHub-Actions build) | free macOS build | free |
+
+**MetaAppID / ClientToken:** *not needed in Developer Mode.* Leave `META_APP_ID = 0` and `CLIENT_TOKEN =` empty
+(`Config/Base.xcconfig`) — Meta's docs: the SDK then skips attestation. You only need real values (from the portal:
+create a project → "Configuration" page) if you later share via release channels / leave Developer Mode.
+Put them in `Config/Local.xcconfig` (see `Local.xcconfig.example`), never in source.
+
+## 2. The two app flavors (important Apple-account detail)
+
+Meta's SDK streams the glasses camera over **Wi-Fi** (phone joins a hotspot the glasses host). That needs the
+*Hotspot Configuration* and *Access Wi-Fi Information* entitlements, which **Apple does not give to free Apple IDs**
+(Meta's maintainers confirm, GitHub issue meta-wearables-dat-ios#276). Their documented free-account workaround is
+**Bluetooth Classic** streaming (lower frame rate/resolution, "development only").
+
+| Xcode target | Camera link | Apple account | Info.plist / entitlements |
+|---|---|---|---|
+| **`GlassesAIFree`** (default) | Bluetooth Classic | **free Apple ID OK** (Sideloadly, 7-day re-sign) | adds `external-accessory` background mode + `com.meta.ar.wearable` protocol; no restricted entitlements |
+| `GlassesAI` | Wi-Fi | **paid** Apple Developer Program ($99/yr) | Hotspot Configuration + wifi-info entitlements |
+
+Start with `GlassesAIFree`. If the camera never delivers frames on your glasses, you need the paid flavor.
+
+## 3. Project layout
+
+```
+project.yml                  XcodeGen spec (2 targets, DAT 1.1.0 via Swift Package Manager)
+Config/                      Info.plist per flavor, entitlements (Wi-Fi flavor), Base.xcconfig
+GlassesAI/Logic/             pure-Foundation: WakeWordMatcher, ChatPayload, TextCleaner, ConversationHistory,
+                             PunchList models/parser/store, zip export
+GlassesAI/Services/          GlassesManager (DAT), WakeWordListener (Speech, including continuous utterance mode),
+                             Speaker (TTS), AudioRoute, ChatClient, KeychainStore, AssistantCoordinator
+GlassesAI/Views/             ContentView, SettingsView, PunchListsView, share sheet
+Tests/GlassesAILogicTests/   30 unit tests (pass on Linux/Swift 6.1 — run with `swift test`)
+scripts/build-ipa.sh         unsigned .ipa builder for a Mac
+.github/workflows/build-ipa.yml   same build on a free GitHub macOS runner
+docs/RESEARCH.md             cloud-Mac rental research + prices
+```
+
+## 4. Build the `.ipa` (no Mac of your own)
+
+### Option A — free: GitHub Actions (recommended; no rental needed)
+1. Create a **public** GitHub repo and push this folder (no secrets are in it; public repos get free macOS minutes).
+2. Repo → **Actions → "Build unsigned IPA" → Run workflow** (scheme `GlassesAIFree`). ~10–15 min.
+3. Download the `GlassesAIFree-unsigned-ipa` artifact (zip) → unzip to get `GlassesAIFree-unsigned.ipa`.
+
+### Option B — a rented Mac (macOS **Tahoe 26.2+** is required: Xcode 26.4 won't install on Sequoia)
+1. Rent per `docs/RESEARCH.md` (e.g. MacinCloud managed M2/M4 on Tahoe, ~$32–35/mo). Connect with its remote desktop.
+2. Check Xcode: `xcodebuild -version` must say **26.4 or newer**. If not: sign in at developer.apple.com with a free Apple
+   ID, download Xcode 26.4.x (the `.xip`, ~3 GB; or `xcodes install 26.4.1`), `sudo xcode-select -s /Applications/Xcode.app`,
+   `sudo xcodebuild -license accept`, `xcodebuild -runFirstLaunch`.
+3. Copy this folder over (zip upload, Dropbox/Drive, or `git clone`), then in Terminal:
+   ```bash
+   cd meta-glasses-ai
+   ./scripts/build-ipa.sh            # installs XcodeGen if missing, runs unit tests, builds GlassesAIFree-unsigned.ipa
+   ```
+4. Download `GlassesAIFree-unsigned.ipa` to the Windows PC. **Cancel the rental** when done (monthly plans renew).
+
+Rented Macs can't install straight to your iPhone (no USB passthrough; Xcode's wireless pairing needs the phone on the
+Mac's network) — that's why we build an unsigned IPA and install it from Windows.
+
+## 5. Install on the iPhone from Windows (Sideloadly, free Apple ID)
+1. Windows: install **iTunes and iCloud from apple.com (the web installers, *not* the Microsoft Store versions)**, then
+   **Sideloadly** from https://sideloadly.io.
+2. iPhone: Settings → Privacy & Security → **Developer Mode → On** (restarts). Plug in with USB, tap *Trust*.
+3. Sideloadly: drag in `GlassesAIFree-unsigned.ipa`, enter your Apple ID, **Start**. (Free-account limits: apps expire in
+   **7 days**, 3 sideloaded apps at once, 10 new App IDs per 7 days. Sideloadly's auto-refresh re-signs while the PC is on and
+   the phone is on the same Wi-Fi; otherwise re-install weekly.)
+4. iPhone: Settings → General → **VPN & Device Management** → trust your Apple ID profile → open **Glasses AI**.
+
+## 6. First run (on the iPhone)
+1. Meta AI app: glasses paired & updated (firmware V130+, app V292+), **Developer Mode on**.
+2. Open **Glasses AI → Connect glasses** → it jumps to Meta AI to approve → returns. The card should show your device with
+   `type: metaGlasses`.
+3. Tap **Camera permission** (one time, opens Meta AI).
+4. ⚙︎ **Settings** → paste your xAI and/or OpenAI key → **Save key** (stored in Keychain; shown only as ••••1234). Models are editable
+   (defaults `grok-4.7` and `gpt-6.1-terra`; set whatever your account has). Pick the active AI on the main screen.
+5. **Start listening** (allow Microphone + Speech Recognition). Put the glasses on and say *"hey glasses, what am I looking at?"*.
+   A beep confirms the wake word; ask your question; stop talking; the answer plays in the glasses.
+6. No glasses handy? Settings → "Allow phone mic/speaker fallback" and use the **Test** box to type a question.
+
+## 7. Punch List mode
+
+Built for irrigation field walk-throughs (controller + station notes) so you don't have to say the wake word at every problem.
+
+1. Connect the glasses as in step 6, then tap **Start punch list**, or say **“start punch list”** (works with or without the wake word once the assistant is already listening).
+2. The app replies *“Punch list started…”* and listens continuously (no wake word) for up to the auto-stop time (default **60 minutes**, 5–120 in Settings). Elapsed time is on the main screen. The screen may lock; listening stays on through the `audio` background mode.
+3. For each problem, look at it and say something like **“controller A, station 12, broken head.”** After a short silence it grabs a glasses photo, has Grok or ChatGPT extract controller, station and a clean description, and speaks **“Got it, item 4.”**
+4. **Current controller:** say **“controller B”** once; later notes can be just **“station 7, leaking valve.”** It keeps using B until you name another controller.
+5. Voice commands (whole phrase): **“undo”** / **“delete last”**, **“stop punch list”** (also “that's all”, “end punch list”).
+6. If the AI call fails (no network, no key, a bad reply), the raw transcript and photo are still saved as **pending**. Open **Saved lists** later and tap **Fill in pending** when you're back online.
+7. **Export zip** from Saved lists (share sheet): `items.csv`, `items.json`, and `photos/item-NN.jpg`. Use that to enter items later on https://app.nisshoca.com. Nothing is uploaded from this app.
+
+Apple's speech recognizer dies after about a minute; the app restarts it automatically between utterances and near the time limit so a long walk isn't cut off.
+
+## 8. How it works
+- **Wake word**: `AVAudioEngine` taps the glasses' Bluetooth HFP microphone (same method as Meta's CameraAccess sample) →
+  `SFSpeechRecognizer` (on-device, restarted every ~50 s) → `WakeWordMatcher` (fuzzy; tolerant of mis-hearings). The mic is
+  turned off while the AI thinks/speaks, so it never hears itself.
+- **Camera**: only on demand. On wake the app starts a short DAT stream (`.raw`, 504×896, 7 fps), keeps the freshest frame as
+  JPEG while you talk, grabs it when you finish, then stops the camera (saves battery; in Wi-Fi mode frees the phone's internet).
+- **AI**: `POST {base}/chat/completions` with a base64 `image_url` part. xAI = `https://api.x.ai/v1`, OpenAI =
+  `https://api.openai.com/v1`; base URL, model and `reasoning_effort` are editable per provider. Short text-only memory
+  (last 4 exchanges, 5-minute expiry); say "start over" to clear.
+- **Voice**: `AVSpeechSynthesizer` using the app audio session (Bluetooth HFP route) → glasses speakers.
+- **Punch list**: the same listener switches to *utterance* mode (every silence-ended phrase is a note). Controller
+  context lives on the saved list. Items and JPEGs are written under the app's Documents folder. Export is a zip
+  built in-app (no third-party library).
+
+## 9. What is and isn't verified
+Verified (against Meta's official sources):
+- Package URL/version 1.1.0, product names (`MWDATCore`, `MWDATCamera`), and every DAT call used here were checked against the
+  1.1.0 `.swiftinterface` files and Meta's `CameraAccess` sample + `AGENTS.md` (Wearables.configure, startRegistration,
+  handleUrl, createSession(AutoDeviceSelector), DeviceSession.start/stateStream, checkPermissionStatus/requestPermission(.camera),
+  addCamera(config:), Stream.start/stop, videoFramePublisher + VideoFrame.makeUIImage, ListenerTokenBag, DeviceType/Compatibility).
+- Info.plist keys (MWDAT dict, URL scheme + `metaWearablesAction` callback, background modes, Bluetooth/local-network keys,
+  `external-accessory` + `com.meta.ar.wearable` for the Classic path, Hotspot/wifi-info entitlements for the Wi-Fi path).
+- Pure logic (wake word matching, request/response JSON, text cleanup, history, punch-list commands, controller/station
+  extraction, current-controller context, CSV/JSON/zip export, add/undo persistence) has **30** passing unit tests (`swift test`).
+- All Swift files parse (`swiftc -parse`) with Swift 6.1.
+
+**NOT verified (no Mac/iPhone/glasses here, Apple frameworks can't be compiled on Linux):**
+1. **It has never been compiled.** Expect a few trivial fixes on first build (Swift 5 language mode is set to minimise strict-concurrency errors).
+2. **Bluetooth Classic streaming on the Adventurer.** Meta documents it as the free-account/dev route, but I found no confirmation
+   for the newest "Meta glasses" hardware. If frames never arrive, the fix is the paid flavor (`GlassesAI`, $99/yr Apple Developer Program).
+3. HFP microphone + wake-word (and punch-list) accuracy in noise; audio staying alive with the screen locked / app backgrounded
+   (`UIBackgroundModes` includes `audio`; punch list turns off the idle-timer lock so the screen can sleep). Opening a glasses
+   camera stream while the app is backgrounded or the phone is locked is especially unverified. The beep may or may not play in the glasses.
+4. Sideloadly may rewrite the bundle ID for free accounts — harmless (callbacks use the `glassesai://` scheme).
+5. Model IDs (`grok-4.7`, `gpt-6.1-terra`) come from the vendors' model pages today; editable in Settings if they change.
+6. If a stream starts but no Wi-Fi/Classic link comes up the SDK reports `deviceNotConnected` after ~30 s — see Meta's troubleshooting docs.
+7. Punch List mode has not been walked in the field: current-controller handoff, “Got it, item N” confirmations, the 1-minute
+   recognizer restart mid-walk, auto-stop at 60 minutes, and zip share-sheet handoff are untested on a device.
+8. There is no login or upload to https://app.nisshoca.com — export is manual on purpose.
+
+## 10. Troubleshooting
+- "Device not connected" / stream stuck on *waiting for device*: Wi-Fi flavor on a free Apple ID (entitlements unsigned) → use `GlassesAIFree`;
+  or glasses folded/not worn; or Developer Mode off; or firmware < V130 (Meta AI → update).
+- `datAppOnTheGlassesUpdateRequired`: tap "Update DAT app on glasses" (Meta AI → App connections).
+- Registration fails right away: Developer Mode off, account not verified (Dec 9+), or Meta AI app too old.
+- Wake word never fires: Settings → try a more distinctive phrase; check the live transcript line under the status; make sure the
+  audio route (Settings → Diagnostics → Show audio route) says input is the glasses (Bluetooth HFP).
+- 401/403 spoken: wrong key. 404: wrong model name. 429: no credit.

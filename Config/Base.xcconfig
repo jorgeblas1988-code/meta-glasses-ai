@@ -1,0 +1,10 @@
+// Shared build settings. Put your own values in Config/Local.xcconfig (git-ignored) - see Local.xcconfig.example.
+// Bundle ID must be unique to you (Apple requires globally-unique App IDs).
+BUNDLE_ID_BASE = com.jorgeblas.glassesai
+
+// Meta Wearables Developer Center values. In *Developer Mode* leave META_APP_ID = 0 and CLIENT_TOKEN empty:
+// the SDK then skips attestation (verified in Meta's iOS AGENTS.md / integration guide).
+META_APP_ID = 0
+CLIENT_TOKEN =
+
+#include? "Local.xcconfig"

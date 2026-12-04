@@ -1,0 +1,280 @@
+import Foundation
+import MWDATCamera
+import MWDATCore
+import SwiftUI
+import UIKit
+
+/// Wraps Meta's Wearables Device Access Toolkit (DAT) 1.1:
+///   Wearables.configure() -> startRegistration() -> createSession(AutoDeviceSelector) -> session.start()
+///   -> requestPermission(.camera) -> session.addCamera(config) -> camera.stream.start() -> frames
+/// API shapes verified against the 1.1.0 .swiftinterface files and Meta's CameraAccess sample.
+@MainActor
+final class GlassesManager: ObservableObject {
+  // MARK: Published UI state
+  @Published private(set) var registrationState: RegistrationState
+  @Published private(set) var deviceSummaries: [String] = []
+  @Published private(set) var hasActiveDevice = false
+  @Published private(set) var sessionState: DeviceSessionState = .idle
+  @Published private(set) var streamState: StreamState = .stopped
+  @Published private(set) var cameraPermissionGranted: Bool?
+  @Published private(set) var lastError: String?
+  @Published private(set) var needsFirmwareUpdate = false
+  @Published private(set) var needsGlassesAppUpdate = false
+
+  // MARK: Private
+  private let wearables: WearablesInterface
+  private let selector: AutoDeviceSelector
+  private var deviceSession: DeviceSession?
+  private var camera: Camera?
+  private let sessionTokens = ListenerTokenBag()
+  private let streamTokens = ListenerTokenBag()
+  private var tasks: [Task<Void, Never>] = []
+  private let frames = FrameStore()
+
+  init() {
+    wearables = Wearables.shared
+    selector = AutoDeviceSelector(wearables: wearables)
+    registrationState = wearables.registrationState
+    refreshDevices(wearables.devices)
+
+    tasks.append(Task { [weak self] in
+      guard let stream = self?.wearables.registrationStateStream() else { return }
+      for await state in stream { self?.registrationState = state }
+    })
+    tasks.append(Task { [weak self] in
+      guard let stream = self?.wearables.devicesStream() else { return }
+      for await ids in stream { self?.refreshDevices(ids) }
+    })
+    tasks.append(Task { [weak self] in
+      guard let stream = self?.selector.activeDeviceStream() else { return }
+      for await id in stream { self?.hasActiveDevice = (id != nil) }
+    })
+  }
+
+  var isRegistered: Bool { registrationState == .registered }
+  var sessionIsLive: Bool { sessionState == .started }
+
+  // MARK: - Registration & URL callback
+
+  func connect() {
+    guard registrationState != .registering else { return }
+    Task {
+      do { try await wearables.startRegistration() }
+      catch let e as RegistrationError { lastError = e.description }
+      catch { lastError = error.localizedDescription }
+    }
+  }
+
+  func disconnect() {
+    Task {
+      do { try await wearables.startUnregistration() }
+      catch { lastError = error.localizedDescription }
+    }
+  }
+
+  /// Call from `.onOpenURL`. Meta AI calls back with `metaWearablesAction` after registration/permission flows.
+  func handle(url: URL) {
+    guard
+      let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+      comps.queryItems?.contains(where: { $0.name == "metaWearablesAction" }) == true
+    else { return }
+    Task {
+      do { _ = try await wearables.handleUrl(url) }
+      catch let e as WearablesHandleURLError { lastError = e.description }
+      catch { lastError = error.localizedDescription }
+    }
+  }
+
+  func openFirmwareUpdate() { Task { try? await wearables.openFirmwareUpdate() } }
+  func openGlassesAppUpdate() { Task { try? await wearables.openDATGlassesAppUpdate() } }
+
+  // MARK: - Permissions
+
+  /// Opens the Meta AI app to grant this app camera access (one-time).
+  @discardableResult
+  func ensureCameraPermission() async -> Bool {
+    do {
+      if try await wearables.checkPermissionStatus(.camera) == .granted {
+        cameraPermissionGranted = true
+        return true
+      }
+      let status = try await wearables.requestPermission(.camera)
+      cameraPermissionGranted = (status == .granted)
+      if status != .granted { lastError = "Camera permission was denied in Meta AI." }
+      return status == .granted
+    } catch {
+      lastError = error.localizedDescription
+      cameraPermissionGranted = false
+      return false
+    }
+  }
+
+  // MARK: - Session
+
+  /// Creates and starts a DeviceSession if none is live. Returns true when `.started`.
+  @discardableResult
+  func ensureSession(timeout: TimeInterval = 20) async -> Bool {
+    if let s = deviceSession, s.state == .started || s.state == .starting || s.state == .paused {
+      return await waitForSessionStarted(timeout: timeout)
+    }
+    guard isRegistered else { lastError = "Glasses aren't connected yet. Tap Connect glasses first."; return false }
+    do throws(DeviceSessionError) {
+      let session = try wearables.createSession(deviceSelector: selector)
+      deviceSession = session
+      observe(session)
+      sessionState = .starting
+      try session.start()
+    } catch {
+      handle(sessionError: error)
+      sessionState = .idle
+      cleanupSession()
+      return false
+    }
+    return await waitForSessionStarted(timeout: timeout)
+  }
+
+  private func waitForSessionStarted(timeout: TimeInterval) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+      if sessionState == .started { return true }
+      if sessionState == .stopped || sessionState == .idle { return false }
+      try? await Task.sleep(nanoseconds: 150_000_000)
+    }
+    return sessionState == .started
+  }
+
+  func stopSession() {
+    stopCamera()
+    deviceSession?.stop()
+  }
+
+  private func observe(_ session: DeviceSession) {
+    session.statePublisher.listen { [weak self] state in
+      Task { @MainActor in
+        guard let self else { return }
+        self.sessionState = state
+        if state == .stopped { self.stopCamera(); self.cleanupSession() }
+      }
+    }.store(in: sessionTokens)
+    session.errorPublisher.listen { [weak self] error in
+      Task { @MainActor in self?.handle(sessionError: error) }
+    }.store(in: sessionTokens)
+  }
+
+  private func cleanupSession() {
+    sessionTokens.clear()
+    deviceSession = nil
+  }
+
+  private func handle(sessionError error: DeviceSessionError) {
+    if error == .datAppOnTheGlassesUpdateRequired { needsGlassesAppUpdate = true }
+    lastError = error.localizedDescription
+  }
+
+  // MARK: - Camera capture (on demand)
+
+  /// Starts a short-lived camera stream. Call when the wake word is heard; the stream keeps the
+  /// freshest frame while the user asks their question.
+  func beginCapture() async {
+    frames.clear()
+    guard await ensureSession() else { return }
+    guard camera == nil, let session = deviceSession, session.state == .started else { return }
+    if cameraPermissionGranted != true {
+      guard await ensureCameraPermission() else { return }
+    }
+    // .raw frames decode straight to UIImage. .medium = 504x896. 7 fps is plenty for a still look
+    // and keeps the (Bluetooth/Wi-Fi) link light. Valid frame rates: 2, 7, 15, 24, 30.
+    let config = StreamConfiguration(videoCodec: .raw, resolution: .medium, frameRate: 7)
+    do {
+      guard let cam = try session.addCamera(config: config) else {
+        lastError = "Couldn't create the glasses camera."
+        return
+      }
+      camera = cam
+      listen(to: cam.stream)
+      streamState = .starting
+      cam.stream.start()
+    } catch {
+      camera = nil
+      lastError = error.localizedDescription
+    }
+  }
+
+  /// Stops the stream and returns the most recent frame as JPEG (nil if no frame arrived).
+  /// If the stream was started moments ago, waits briefly for the first frame.
+  func endCapture(waitForFirstFrame: TimeInterval = 2.0) async -> Data? {
+    if camera != nil, frames.latest() == nil {
+      let deadline = Date().addingTimeInterval(waitForFirstFrame)
+      while frames.latest() == nil, Date() < deadline, camera != nil {
+        try? await Task.sleep(nanoseconds: 100_000_000)
+      }
+    }
+    let jpeg = frames.latest()
+    stopCamera()
+    return jpeg
+  }
+
+  func stopCamera() {
+    camera?.stop()   // cascades to the stream and detaches the camera so addCamera() can run again
+    camera = nil
+    streamTokens.clear()
+    streamState = .stopped
+  }
+
+  private func listen(to stream: MWDATCamera.Stream) {
+    let frames = self.frames
+    stream.statePublisher.listen { [weak self] state in
+      Task { @MainActor in self?.streamState = state }
+    }.store(in: streamTokens)
+
+    // Runs off the main thread; convert to JPEG at most ~3x/second.
+    stream.videoFramePublisher.listen { frame in
+      guard frames.shouldConvertNow() else { return }
+      guard let image = frame.makeUIImage() else { return }
+      if let data = image.jpegData(compressionQuality: 0.75) { frames.store(data, preview: image) }
+    }.store(in: streamTokens)
+
+    stream.errorPublisher.listen { [weak self] error in
+      Task { @MainActor in self?.lastError = error.localizedDescription }
+    }.store(in: streamTokens)
+  }
+
+  var latestPreview: UIImage? { frames.latestPreview() }
+
+  // MARK: - Devices
+
+  private func refreshDevices(_ ids: [DeviceIdentifier]) {
+    deviceSummaries = ids.map { id in
+      guard let d = wearables.deviceForIdentifier(id) else { return id }
+      // deviceType() is how the SDK classifies the model: e.g. .metaGlasses for the Adventurer.
+      return "\(d.nameOrId()) — type: \(d.deviceType().rawValue), \(d.compatibility().displayString)"
+    }
+    needsFirmwareUpdate = ids.contains { wearables.deviceForIdentifier($0)?.compatibility() == .deviceUpdateRequired }
+  }
+}
+
+/// Thread-safe holder for the newest JPEG frame (written from the SDK's callback thread).
+final class FrameStore: @unchecked Sendable {
+  private let lock = NSLock()
+  private var jpeg: Data?
+  private var preview: UIImage?
+  private var lastConvert = Date.distantPast
+
+  func clear() { lock.lock(); jpeg = nil; preview = nil; lastConvert = .distantPast; lock.unlock() }
+
+  func shouldConvertNow() -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    let now = Date()
+    if now.timeIntervalSince(lastConvert) < 0.3 { return false }
+    lastConvert = now
+    return true
+  }
+
+  func store(_ data: Data, preview image: UIImage) { lock.lock(); jpeg = data; preview = image; lock.unlock() }
+  func latest() -> Data? { lock.lock(); defer { lock.unlock() }; return jpeg }
+  func latestPreview() -> UIImage? { lock.lock(); defer { lock.unlock() }; return preview }
+}
+
+extension GlassesManager {
+  func clearError() { lastError = nil }
+}

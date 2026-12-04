@@ -1,0 +1,178 @@
+import AVFoundation
+import SwiftUI
+
+struct SettingsView: View {
+  @Environment(\.dismiss) private var dismiss
+
+  @AppStorage(Keys.provider) private var providerRaw = Defaults.provider
+  @AppStorage(Keys.wakePhrase) private var wakePhrase = Defaults.wakePhrase
+  @AppStorage(Keys.systemPrompt) private var systemPrompt = Defaults.systemPrompt
+  @AppStorage(Keys.localeID) private var localeID = Defaults.localeID
+  @AppStorage(Keys.silenceTimeout) private var silenceTimeout = Defaults.silenceTimeout
+  @AppStorage(Keys.includePhoto) private var includePhoto = Defaults.includePhoto
+  @AppStorage(Keys.imageDetail) private var imageDetail = Defaults.imageDetail
+  @AppStorage(Keys.requireOnDevice) private var requireOnDevice = Defaults.requireOnDevice
+  @AppStorage(Keys.allowPhoneMic) private var allowPhoneMic = Defaults.allowPhoneMic
+  @AppStorage(Keys.keepScreenAwake) private var keepScreenAwake = Defaults.keepScreenAwake
+  @AppStorage(Keys.playEarcon) private var playEarcon = Defaults.playEarcon
+  @AppStorage(Keys.speechRate) private var speechRate = Defaults.speechRate
+  @AppStorage(Keys.voiceID) private var voiceID = Defaults.voiceID
+  @AppStorage(Keys.rememberTurns) private var rememberTurns = Defaults.rememberTurns
+  @AppStorage(Keys.punchListAutoStopMinutes) private var punchListAutoStopMinutes = Defaults.punchListAutoStopMinutes
+
+  private var punchAutoStop: Binding<Double> {
+    Binding(
+      get: { Double(punchListAutoStopMinutes) },
+      set: { punchListAutoStopMinutes = Int($0.rounded()) }
+    )
+  }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section("Active AI") {
+          Picker("Provider", selection: $providerRaw) {
+            ForEach(AIProvider.allCases) { Text($0.displayName).tag($0.rawValue) }
+          }
+          .pickerStyle(.segmented)
+          Text("Both keys can be saved; the one selected here is used for questions. You can also switch on the main screen.")
+            .font(.footnote).foregroundStyle(.secondary)
+        }
+
+        ForEach(AIProvider.allCases) { provider in
+          ProviderSection(provider: provider)
+        }
+
+        Section("Wake word") {
+          TextField("Wake phrase", text: $wakePhrase)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+          Text("Two or three syllables work best (e.g. “hey glasses”, “computer”, “hey jarvis”). Matching is fuzzy, so it still triggers on small mis-hearings.")
+            .font(.footnote).foregroundStyle(.secondary)
+          Picker("Language", selection: $localeID) {
+            ForEach(["en-US", "en-GB", "es-US", "es-MX", "es-ES", "fr-FR", "de-DE", "pt-BR", "it-IT"], id: \.self) { Text($0).tag($0) }
+          }
+          VStack(alignment: .leading) {
+            Text("End of question after \(silenceTimeout, specifier: "%.1f") s of silence")
+            Slider(value: $silenceTimeout, in: 0.8...4.0, step: 0.1)
+          }
+          Toggle("Require on-device speech recognition", isOn: $requireOnDevice)
+        }
+
+        Section("Camera") {
+          Toggle("Attach a glasses photo to each question", isOn: $includePhoto)
+          Picker("Image detail", selection: $imageDetail) {
+            Text("auto").tag("auto"); Text("low (faster)").tag("low"); Text("high (reads small text)").tag("high")
+          }
+        }
+
+        Section("Voice") {
+          Picker("Voice", selection: $voiceID) {
+            Text("Default").tag("")
+            ForEach(Speaker.availableVoices(localeID: localeID), id: \.identifier) { v in
+              Text("\(v.name) (\(qualityName(v.quality)))").tag(v.identifier)
+            }
+          }
+          VStack(alignment: .leading) {
+            Text("Speech speed")
+            Slider(value: Binding(get: { Double(speechRate) }, set: { speechRate = $0 }),
+                   in: Double(AVSpeechUtteranceMinimumSpeechRate)...Double(AVSpeechUtteranceMaximumSpeechRate))
+          }
+          Toggle("Beep when the wake word is heard", isOn: $playEarcon)
+          Stepper("Remember last \(rememberTurns) exchanges", value: $rememberTurns, in: 0...10)
+        }
+
+        Section("Punch list") {
+          VStack(alignment: .leading) {
+            Text("Auto-stop after \(punchListAutoStopMinutes) minutes")
+            Slider(value: punchAutoStop, in: 5...120, step: 5)
+          }
+          Text("During a punch list the screen may lock; listening stays on through the audio background mode. Each spoken note is saved on this phone (photo, controller, station, description) for later entry into your punch-list site — nothing is uploaded.")
+            .font(.footnote).foregroundStyle(.secondary)
+        }
+
+        Section("Behavior") {
+          Toggle("Keep screen awake while listening (Q&A only; punch list lets the screen lock)", isOn: $keepScreenAwake)
+          Toggle("Allow phone mic/speaker fallback (testing)", isOn: $allowPhoneMic)
+        }
+
+        Section("System prompt") {
+          TextEditor(text: $systemPrompt).frame(minHeight: 120)
+          Button("Reset to default") { systemPrompt = Defaults.systemPrompt }
+        }
+
+        Section("Diagnostics") {
+          LabeledContent("Build", value: Build.flavorDescription)
+          LabeledContent("MetaAppID", value: Build.metaAppID.isEmpty ? "(empty = Developer Mode)" : Build.metaAppID)
+          Button("Show audio route") { audioRoute = AudioRoute.snapshot().summary }
+          if !audioRoute.isEmpty { Text(audioRoute).font(.footnote) }
+        }
+      }
+      .navigationTitle("Settings")
+      .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+    }
+  }
+
+  @State private var audioRoute = ""
+
+  private func qualityName(_ q: AVSpeechSynthesisVoiceQuality) -> String {
+    switch q { case .premium: return "premium"; case .enhanced: return "enhanced"; default: return "standard" }
+  }
+}
+
+/// One provider's key (Keychain), model, base URL and reasoning effort.
+private struct ProviderSection: View {
+  let provider: AIProvider
+  @AppStorage private var model: String
+  @AppStorage private var baseURL: String
+  @AppStorage private var reasoning: String
+  @State private var keyDraft = ""
+  @State private var hint: String?
+  @State private var message: String?
+
+  init(provider: AIProvider) {
+    self.provider = provider
+    _model = AppStorage(wrappedValue: provider.defaultModel, provider.modelKey)
+    _baseURL = AppStorage(wrappedValue: provider.defaultBaseURL, provider.baseURLKey)
+    _reasoning = AppStorage(wrappedValue: provider.defaultReasoningEffort, provider.reasoningKey)
+  }
+
+  var body: some View {
+    Section(provider.displayName) {
+      SecureField("API key", text: $keyDraft)
+        .textInputAutocapitalization(.never).autocorrectionDisabled()
+        .textContentType(.password)
+      HStack {
+        Button("Save key") { save() }.disabled(keyDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+        Spacer()
+        if hint != nil { Button("Remove", role: .destructive) { remove() } }
+      }
+      .buttonStyle(.bordered)
+      if let hint { Label("Stored in Keychain \(hint)", systemImage: "lock.fill").font(.footnote).foregroundStyle(.green) }
+      if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+      Link("Get a key", destination: provider.keyHelpURL).font(.footnote)
+
+      TextField("Model", text: $model).textInputAutocapitalization(.never).autocorrectionDisabled()
+      TextField("Base URL", text: $baseURL).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+      TextField("Reasoning effort (blank = don't send)", text: $reasoning).textInputAutocapitalization(.never).autocorrectionDisabled()
+      Button("Reset model / URL / effort to defaults") {
+        model = provider.defaultModel; baseURL = provider.defaultBaseURL; reasoning = provider.defaultReasoningEffort
+      }.font(.footnote)
+    }
+    .onAppear { hint = KeychainStore.maskedHint(account: provider.keychainAccount) }
+  }
+
+  private func save() {
+    do {
+      try KeychainStore.set(keyDraft, account: provider.keychainAccount)
+      keyDraft = ""
+      hint = KeychainStore.maskedHint(account: provider.keychainAccount)
+      message = nil
+    } catch { message = error.localizedDescription }
+  }
+
+  private func remove() {
+    KeychainStore.delete(account: provider.keychainAccount)
+    hint = nil
+    message = "Key removed."
+  }
+}

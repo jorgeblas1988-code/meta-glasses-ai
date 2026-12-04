@@ -1,0 +1,125 @@
+import Foundation
+
+/// UserDefaults keys + defaults. Views bind with @AppStorage(Keys.x); the assistant reads a
+/// snapshot with `AppSettings.load()` each time it starts listening.
+enum Keys {
+  static let provider = "provider"
+  static let wakePhrase = "wakePhrase"
+  static let systemPrompt = "systemPrompt"
+  static let localeID = "localeID"
+  static let silenceTimeout = "silenceTimeout"
+  static let includePhoto = "includePhoto"
+  static let imageDetail = "imageDetail"
+  static let requireOnDevice = "requireOnDevice"
+  static let allowPhoneMic = "allowPhoneMic"
+  static let keepScreenAwake = "keepScreenAwake"
+  static let playEarcon = "playEarcon"
+  static let speechRate = "speechRate"
+  static let voiceID = "voiceID"
+  static let rememberTurns = "rememberTurns"
+  static let punchListAutoStopMinutes = "punchListAutoStopMinutes"
+}
+
+enum Defaults {
+  static let provider = AIProvider.xai.rawValue
+  static let wakePhrase = "hey glasses"
+  static let systemPrompt = """
+    You are a voice assistant living in the user's smart glasses. If an image is attached, it is \
+    what the user is looking at right now through the glasses camera. Answer out loud in one to \
+    three short, natural sentences. No markdown, no lists, no emojis. If the image is unclear, say so briefly.
+    """
+  static let localeID = "en-US"
+  static let silenceTimeout = 1.8
+  static let includePhoto = true
+  static let imageDetail = "auto"
+  static let requireOnDevice = true
+  static let allowPhoneMic = false
+  static let keepScreenAwake = true
+  static let playEarcon = true
+  static let speechRate = 0.5          // AVSpeechUtteranceDefaultSpeechRate
+  static let voiceID = ""
+  static let rememberTurns = 4         // question/answer pairs
+  static let punchListAutoStopMinutes = 60
+
+  static func registerAll() {
+    var d: [String: Any] = [
+      Keys.provider: provider, Keys.wakePhrase: wakePhrase, Keys.systemPrompt: systemPrompt,
+      Keys.localeID: localeID, Keys.silenceTimeout: silenceTimeout, Keys.includePhoto: includePhoto,
+      Keys.imageDetail: imageDetail, Keys.requireOnDevice: requireOnDevice, Keys.allowPhoneMic: allowPhoneMic,
+      Keys.keepScreenAwake: keepScreenAwake, Keys.playEarcon: playEarcon, Keys.speechRate: speechRate,
+      Keys.voiceID: voiceID, Keys.rememberTurns: rememberTurns,
+      Keys.punchListAutoStopMinutes: punchListAutoStopMinutes,
+    ]
+    for p in AIProvider.allCases {
+      d[p.modelKey] = p.defaultModel
+      d[p.baseURLKey] = p.defaultBaseURL
+      d[p.reasoningKey] = p.defaultReasoningEffort
+    }
+    UserDefaults.standard.register(defaults: d)
+  }
+}
+
+struct ProviderConfig {
+  var provider: AIProvider
+  var model: String
+  var baseURL: String
+  var reasoningEffort: String
+  var apiKey: String?
+}
+
+struct AppSettings {
+  var provider: AIProvider
+  var wakePhrase: String
+  var systemPrompt: String
+  var localeID: String
+  var silenceTimeout: Double
+  var includePhoto: Bool
+  var imageDetail: String
+  var requireOnDevice: Bool
+  var allowPhoneMic: Bool
+  var keepScreenAwake: Bool
+  var playEarcon: Bool
+  var speechRate: Float
+  var voiceID: String
+  var rememberTurns: Int
+  var punchListAutoStopMinutes: Int
+
+  static func load(_ d: UserDefaults = .standard) -> AppSettings {
+    AppSettings(
+      provider: AIProvider(rawValue: d.string(forKey: Keys.provider) ?? "") ?? .xai,
+      wakePhrase: d.string(forKey: Keys.wakePhrase) ?? Defaults.wakePhrase,
+      systemPrompt: d.string(forKey: Keys.systemPrompt) ?? Defaults.systemPrompt,
+      localeID: d.string(forKey: Keys.localeID) ?? Defaults.localeID,
+      silenceTimeout: d.double(forKey: Keys.silenceTimeout),
+      includePhoto: d.bool(forKey: Keys.includePhoto),
+      imageDetail: d.string(forKey: Keys.imageDetail) ?? Defaults.imageDetail,
+      requireOnDevice: d.bool(forKey: Keys.requireOnDevice),
+      allowPhoneMic: d.bool(forKey: Keys.allowPhoneMic),
+      keepScreenAwake: d.bool(forKey: Keys.keepScreenAwake),
+      playEarcon: d.bool(forKey: Keys.playEarcon),
+      speechRate: Float(d.double(forKey: Keys.speechRate)),
+      voiceID: d.string(forKey: Keys.voiceID) ?? "",
+      rememberTurns: d.integer(forKey: Keys.rememberTurns),
+      punchListAutoStopMinutes: {
+        let v = d.integer(forKey: Keys.punchListAutoStopMinutes)
+        return v == 0 ? Defaults.punchListAutoStopMinutes : v
+      }()
+    )
+  }
+
+  func config(for provider: AIProvider, defaults d: UserDefaults = .standard) -> ProviderConfig {
+    func nonEmpty(_ s: String?, _ fallback: String) -> String {
+      let t = (s ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      return t.isEmpty ? fallback : t
+    }
+    return ProviderConfig(
+      provider: provider,
+      model: nonEmpty(d.string(forKey: provider.modelKey), provider.defaultModel),
+      baseURL: nonEmpty(d.string(forKey: provider.baseURLKey), provider.defaultBaseURL),
+      reasoningEffort: (d.string(forKey: provider.reasoningKey) ?? "").trimmingCharacters(in: .whitespaces),
+      apiKey: KeychainStore.get(account: provider.keychainAccount)
+    )
+  }
+
+  var activeConfig: ProviderConfig { config(for: provider) }
+}
