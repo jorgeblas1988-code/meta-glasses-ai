@@ -146,6 +146,11 @@ Apple's speech recognizer dies after about a minute; the app restarts it automat
   “agregar/añadir/nuevo problema”, “listo/terminado/ya terminé”, “cancelar”, “deshacer/borrar el último”,
   “dile/pregúntale/manda a JB”, and action words like “manda un correo”, “recuérdame”, “envía”. Punch-list items keep
   the raw transcript and get an English description for app.nisshoca.com.
+- **After the wake phrase (v1.1.4)**: nothing finishes or cancels in the first 1.5 s; a recognizer ending/erroring that
+  isn't the transcript source is ignored; if every recognizer ends early they restart while the engine and mic tap stay
+  up; an `AVAudioEngineConfigurationChange` / route change rebuilds the tap and keeps the question going; a flaky
+  recognizer in dual mode is dropped instead of stopping. The Activity log (🔎 lines) records which recognizer ended,
+  with which error code, and why a question or wake ended.
 - **Interruptions**: a phone call or Siri pauses listening, stops TTS, and keeps the punch list; in-progress notes are
   saved immediately. When the call ends, the app resumes and says “Back on, controller X”.
 - **Send to JB**: optional webhook + private GitHub inbox (`jorgeblas1988-code/glasses-ai-inbox` by default). Config
@@ -174,7 +179,7 @@ Verified (against Meta's official sources):
   `external-accessory` + `com.meta.ar.wearable` for the Classic path, Hotspot/wifi-info entitlements for the Wi-Fi path).
 - Pure logic (wake word matching, request/response JSON, text cleanup, history, punch-list commands, controller/station
   extraction, current-controller context, CSV/JSON/zip export, add/undo persistence, TTS chunking,
-  Hey JB matching, Send-to-JB config/intents/replies, site/done commands) has **75** passing unit tests (`swift test`).
+  Hey JB matching, Send-to-JB config/intents/replies, site/done commands) has **85** passing unit tests (`swift test`).
 - All Swift files parse (`swiftc -parse`) with Swift 6.1.
 
 **NOT verified (no Mac/iPhone/glasses here, Apple frameworks can't be compiled on Linux):**

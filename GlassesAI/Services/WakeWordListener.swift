@@ -56,6 +56,8 @@ final class WakeWordListener: ObservableObject {
   var onProblem: ((String) -> Void)?
   /// Shown in the status line, e.g. when the Spanish recognizer could not start. nil clears it.
   var onNotice: ((String?) -> Void)?
+  /// One-line "why did listening change" messages for the activity log (recognizer, error code, timings).
+  var onDiagnostic: ((String) -> Void)?
 
   // Audio-thread-safe handoff of buffers to whichever requests are current (one per recognizer).
   private final class RequestBox: @unchecked Sendable {
@@ -76,6 +78,7 @@ final class WakeWordListener: ObservableObject {
     var startedAt = Date()
     var ended = false
     var quickFailures = 0
+    var hardErrors: [Date] = []
     var disabled = false
     init(localeID: String, recognizer: SFSpeechRecognizer, onDevice: Bool) {
       self.localeID = localeID; self.recognizer = recognizer; self.onDevice = onDevice
@@ -98,6 +101,20 @@ final class WakeWordListener: ObservableObject {
   private var awakeSince = Date()
   private var currentQuestion = ""
   private var recentErrors: [Date] = []
+
+  // After the wake phrase
+  private var sourceLocale: String?          // which recognizer the question text currently comes from
+  private var awakeRestarts = 0
+  private var awakeRestartPending = false
+  private var wakeConsumed = false           // wake phrase already heard; new tasks won't repeat it
+
+  // Shared audio tap bookkeeping (the engine and tap are NOT torn down by recognizer restarts)
+  private var tapSampleRate = 0.0
+  private var tapChannels: AVAudioChannelCount = 0
+  private var rebuildAttempts = 0
+  private var rebuildPending = false
+
+  private func diag(_ text: String) { onDiagnostic?(text) }
 
   // MARK: - Permissions
 
@@ -151,20 +168,31 @@ final class WakeWordListener: ObservableObject {
       onNotice?(nil)
     }
 
-    let input = engine.inputNode
-    let format = input.outputFormat(forBus: 0)
-    guard format.sampleRate > 0, format.channelCount > 0 else { throw ListenerError.noAudioInput }
-    input.removeTap(onBus: 0)
-    let box = self.box
-    input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in box.append(buffer) }
-    engine.prepare()
-    try engine.start()
+    try installTapAndStart()
+    awakeRestarts = 0
+    wakeConsumed = false
+    sourceLocale = nil
 
     resetCapture()
     beginRecognitionTask()
     phase = .listening
     startMonitor()
     observeAudioNotifications()
+    diag("Listening started: \(recognizerSummary) • mic \(Int(tapSampleRate)) Hz • \(routeSummary)")
+  }
+
+  /// (Re)installs the single shared mic tap and starts the engine. Both recognizers read from this tap.
+  private func installTapAndStart() throws {
+    let input = engine.inputNode
+    let format = input.outputFormat(forBus: 0)
+    guard format.sampleRate > 0, format.channelCount > 0 else { throw ListenerError.noAudioInput }
+    input.removeTap(onBus: 0)
+    let box = self.box
+    input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in box.append(buffer) }
+    tapSampleRate = format.sampleRate
+    tapChannels = format.channelCount
+    engine.prepare()
+    try engine.start()
   }
 
   private var activeSlots: [Slot] { slots.filter { !$0.disabled } }
@@ -217,6 +245,9 @@ final class WakeWordListener: ObservableObject {
   // MARK: - Recognition task
 
   private func resetCapture() {
+    wakeConsumed = false
+    sourceLocale = nil
+    awakeRestartPending = false
     currentQuestion = ""
     liveTranscript = ""
     lastChange = Date()
@@ -251,8 +282,12 @@ final class WakeWordListener: ObservableObject {
         let confidence = segments.isEmpty ? 0 : Double(segments.map(\.confidence).reduce(0, +)) / Double(segments.count)
         let isFinal = result?.isFinal ?? false
         let failed = error != nil
+        let ns = error as NSError?
+        let errDomain = ns?.domain
+        let errCode = ns?.code
         Task { @MainActor [weak self] in
-          self?.handleRecognition(slot: index, text: text, confidence: confidence, isFinal: isFinal, failed: failed, generation: gen)
+          self?.handleRecognition(slot: index, text: text, confidence: confidence, isFinal: isFinal, failed: failed,
+                                  errorDomain: errDomain, errorCode: errCode, generation: gen)
         }
       }
     }
@@ -278,7 +313,8 @@ final class WakeWordListener: ObservableObject {
     beginRecognitionTask()
   }
 
-  private func handleRecognition(slot index: Int, text: String?, confidence: Double, isFinal: Bool, failed: Bool, generation gen: Int) {
+  private func handleRecognition(slot index: Int, text: String?, confidence: Double, isFinal: Bool, failed: Bool,
+                                 errorDomain: String?, errorCode: Int?, generation gen: Int) {
     guard gen == generation, phase != .stopped, phase != .handoff, slots.indices.contains(index) else { return }
     let slot = slots[index]
     guard !slot.disabled else { return }
@@ -292,36 +328,101 @@ final class WakeWordListener: ObservableObject {
 
     guard isFinal || failed else { return }
     slot.ended = true
+    let ageOfTask = Date().timeIntervalSince(slot.startedAt)
+    let what = failed ? "error \(RecognizerErrorPolicy.describe(domain: errorDomain, code: errorCode))" : "final result"
+    let lang = ListeningLanguage.languageName(slot.localeID)
+    diag("\(lang) recognizer ended (\(what)) after \(String(format: "%.1f", ageOfTask)) s while \(phase == .awake ? "awake" : "listening")" +
+         (slot.text.isEmpty ? ", heard nothing" : ", last text “\(slot.text.prefix(60))”"))
 
-    // A recognizer that dies right away without hearing anything is probably not allowed to run
-    // (iOS limits concurrent recognizers) — after two quick failures drop it for this session.
-    if failed, slot.text.isEmpty, Date().timeIntervalSince(slot.startedAt) < 1.5 {
-      slot.quickFailures += 1
-      if slot.quickFailures >= 2, activeSlots.count > 1 {
-        dropSlot(slot)
-        if phase == .listening { scheduleRestart() }
+    if failed {
+      let benign = RecognizerErrorPolicy.isBenign(domain: errorDomain, code: errorCode)
+      let now = Date()
+      if !benign {
+        slot.hardErrors = slot.hardErrors.filter { now.timeIntervalSince($0) < RecognizerErrorPolicy.window } + [now]
+      }
+      // A recognizer that dies right away without hearing anything is probably not allowed to run
+      // (iOS limits concurrent recognizers) — after two quick failures drop it for this session.
+      if slot.text.isEmpty, ageOfTask < 1.5 {
+        slot.quickFailures += 1
+        if slot.quickFailures >= 2, activeSlots.count > 1 { dropSlot(slot, reason: "failed to start twice"); afterDrop(); return }
+      }
+      // Dual mode: a recognizer that keeps erroring at runtime is dropped; the other one carries on.
+      if RecognizerErrorPolicy.shouldDrop(hardErrorsInWindow: slot.hardErrors.count, activeRecognizers: activeSlots.count) {
+        dropSlot(slot, reason: "\(slot.hardErrors.count) errors in \(Int(RecognizerErrorPolicy.window)) s")
+        afterDrop()
         return
       }
     }
 
-    let stillRunning = activeSlots.contains { !$0.ended }
     if phase == .awake {
-      // Wait for the other recognizer too; once every recognizer has ended, use what we have.
-      if !stillRunning {
-        if !currentQuestion.isEmpty { finishQuestion() } else { cancelAwake() }
-      }
+      handleSlotEndedWhileAwake(slot)
       return
     }
+
     if failed {
       let now = Date()
       recentErrors = recentErrors.filter { now.timeIntervalSince($0) < 10 } + [now]
       if recentErrors.count > 6 * max(1, activeSlots.count) {
-        onProblem?("Speech recognition keeps failing. Check the Speech Recognition permission and try again.")
+        if activeSlots.count > 1, let worst = activeSlots.max(by: { $0.hardErrors.count < $1.hardErrors.count }) {
+          // Never stop listening while one language still works.
+          dropSlot(worst, reason: "recognition kept failing")
+          recentErrors = []
+          afterDrop()
+          return
+        }
+        diag("Giving up: speech recognition failed \(recentErrors.count) times in 10 s (last \(RecognizerErrorPolicy.describe(domain: errorDomain, code: errorCode)))")
+        onProblem?("Speech recognition keeps failing (\(RecognizerErrorPolicy.describe(domain: errorDomain, code: errorCode))). Check the Speech Recognition permission and try again.")
         return
       }
     }
     // Normal ~1 minute rollover or "no speech detected": start fresh tasks (for all recognizers together).
     scheduleRestart()
+  }
+
+  private func afterDrop() {
+    if phase == .listening { scheduleRestart() }
+    else if phase == .awake { scheduleAwakeRestart(reason: "a recognizer was dropped") }
+  }
+
+  /// A recognizer ended after the wake phrase. Only the recognizer the question comes from matters.
+  private func handleSlotEndedWhileAwake(_ slot: Slot) {
+    let running = activeSlots.filter { !$0.ended }.map(\.localeID)
+    let action = AwakePolicy.slotEnded(ended: slot.localeID, source: sourceLocale, running: running,
+                                       questionEmpty: currentQuestion.isEmpty)
+    switch action {
+    case .ignoreNonSource:
+      diag("Ignored: \(ListeningLanguage.languageName(slot.localeID)) is not the question source (\(sourceLocale.map(ListeningLanguage.languageName) ?? "none")); still listening")
+    case .switchSource(let to):
+      sourceLocale = to
+      diag("Question source \(ListeningLanguage.languageName(slot.localeID)) ended with no words; switched to \(ListeningLanguage.languageName(to)), still listening")
+    case .useQuestion:
+      finishQuestion(reason: "\(ListeningLanguage.languageName(slot.localeID)) recognizer ended with a question")
+    case .noneLeft:
+      let age = Date().timeIntervalSince(awakeSince)
+      let decision = AwakePolicy.allEnded(age: age, questionEmpty: currentQuestion.isEmpty, restartsUsed: awakeRestarts,
+                                          silenceTimeout: config?.silenceTimeout ?? 1.8)
+      switch decision {
+      case .useQuestion: finishQuestion(reason: "all recognizers ended with a question")
+      case .restartRecognizers: scheduleAwakeRestart(reason: "all recognizers ended \(String(format: "%.1f", age)) s after the wake phrase")
+      case .cancel(let why): cancelAwake(reason: why)
+      }
+    }
+  }
+
+  /// Restarts the recognizers but stays awake: the engine, the tap and the wake state are untouched.
+  private func scheduleAwakeRestart(reason: String) {
+    guard !awakeRestartPending else { return }
+    awakeRestartPending = true
+    awakeRestarts += 1
+    diag("Restarting recognizers while awake (\(awakeRestarts)/\(AwakePolicy.maxAwakeRestarts)): \(reason)")
+    Task { @MainActor in
+      try? await Task.sleep(nanoseconds: 250_000_000)
+      self.awakeRestartPending = false
+      guard self.phase == .awake else { return }
+      self.wakeConsumed = true
+      self.lastChange = Date()
+      self.beginRecognitionTask()
+    }
   }
 
   private func scheduleRestart() {
@@ -334,11 +435,13 @@ final class WakeWordListener: ObservableObject {
     }
   }
 
-  private func dropSlot(_ slot: Slot) {
+  private func dropSlot(_ slot: Slot, reason: String) {
     slot.disabled = true
     slot.task?.cancel(); slot.task = nil
     updateSummary()
+    diag("Dropped \(ListeningLanguage.languageName(slot.localeID)) recognizer (\(reason))")
     if let kept = activeSlots.first {
+      if sourceLocale == slot.localeID { sourceLocale = kept.localeID }
       onNotice?(ListeningLanguage.fallbackNotice(dropped: slot.localeID, kept: kept.localeID))
     }
   }
@@ -362,38 +465,60 @@ final class WakeWordListener: ObservableObject {
 
     /// The wake phrase counts if it was heard by ANY recognizer; the question is then the best
     /// remainder among the recognizers that heard it.
-    func wakeRemainder() -> (matched: Bool, text: String) {
+    func wakeRemainder() -> (matched: Bool, text: String, locale: String?) {
       let matchedCands: [TranscriptCandidate] = candidates.compactMap { c in
         guard let m = matcher.lastMatch(in: c.text) else { return nil }
         return TranscriptCandidate(localeID: c.localeID, text: m.remainder, confidence: c.confidence)
       }
-      guard !matchedCands.isEmpty else { return (false, "") }
-      return (true, pickTranscript(matchedCands)?.text ?? "")
+      guard !matchedCands.isEmpty else { return (false, "", nil) }
+      // Prefer a recognizer that has words after the wake phrase; the picker handles that.
+      let picked = pickTranscript(matchedCands)
+      return (true, picked?.text ?? "", picked?.localeID ?? matchedCands.first?.localeID)
     }
-    func wholeText() -> String {
-      (pickTranscript(candidates)?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    func wholePick() -> TranscriptCandidate? {
+      pickTranscript(candidates).map {
+        TranscriptCandidate(localeID: $0.localeID, text: $0.text.trimmingCharacters(in: .whitespacesAndNewlines), confidence: $0.confidence)
+      }
+    }
+    func wholeText() -> String { wholePick()?.text ?? "" }
+
+    // After the wake phrase was heard, restarted recognizers won't repeat it: everything they hear is the question
+    // (a repeated wake phrase is still stripped).
+    if phase == .awake && wakeConsumed {
+      let w = wakeRemainder()
+      if w.matched {
+        sourceLocale = w.locale ?? sourceLocale
+        applyCapture(text: w.text, announceWake: false)
+      } else if let whole = wholePick(), !whole.text.isEmpty {
+        sourceLocale = whole.localeID
+        applyCapture(text: whole.text, announceWake: false)
+      }
+      return
     }
 
     if cfg.mode == .utterance && !cfg.requireWakePhrase {
-      let text = wholeText()
-      guard !text.isEmpty else { return }
-      applyCapture(text: text, announceWake: true)
+      guard let whole = wholePick(), !whole.text.isEmpty else { return }
+      sourceLocale = whole.localeID
+      applyCapture(text: whole.text, announceWake: true)
       return
     }
 
     if cfg.requireWakePhrase {
       let w = wakeRemainder()
-      if w.matched { applyCapture(text: w.text, announceWake: true) }
+      if w.matched {
+        sourceLocale = w.locale
+        applyCapture(text: w.text, announceWake: true)
+      }
       return
     }
 
     // Wake phrase not required, normal Q&A: a wake phrase (if said) is stripped, otherwise the whole utterance is the question.
     if cfg.mode == .wakeWord {
       let w = wakeRemainder()
-      if w.matched { applyCapture(text: w.text, announceWake: true); return }
-      let text = wholeText()
-      guard !text.isEmpty else { return }
-      applyCapture(text: text, announceWake: true)
+      if w.matched { sourceLocale = w.locale; applyCapture(text: w.text, announceWake: true); return }
+      guard let whole = wholePick(), !whole.text.isEmpty else { return }
+      sourceLocale = whole.localeID
+      applyCapture(text: whole.text, announceWake: true)
     }
   }
 
@@ -404,6 +529,11 @@ final class WakeWordListener: ObservableObject {
       awakeSince = Date()
       lastChange = Date()
       currentQuestion = text
+      awakeRestarts = 0
+      awakeRestartPending = false
+      wakeConsumed = false
+      let heard = sourceLocale.map(ListeningLanguage.languageName) ?? "?"
+      diag("Wake phrase heard by the \(heard) recognizer" + (text.isEmpty ? " (no words after it yet)" : ", already heard: “\(text.prefix(60))”"))
       if announceWake { onWake?() }
     case .awake:
       if text != currentQuestion {
@@ -437,28 +567,33 @@ final class WakeWordListener: ObservableObject {
         restartTaskIfNeeded()
       }
     case .awake:
-      let quiet = now.timeIntervalSince(lastChange)
-      let age = now.timeIntervalSince(awakeSince)
-      let nearTaskLimit = now.timeIntervalSince(taskStartedAt) > 55
-      if !currentQuestion.isEmpty && (quiet >= cfg.silenceTimeout || age >= 25 || (nearTaskLimit && quiet >= 0.4)) {
-        finishQuestion()
-      } else if currentQuestion.isEmpty && age >= 7 {
-        cancelAwake()   // only said the wake phrase, then nothing
+      let decision = AwakePolicy.tick(
+        age: now.timeIntervalSince(awakeSince),
+        quiet: now.timeIntervalSince(lastChange),
+        questionEmpty: currentQuestion.isEmpty,
+        silenceTimeout: cfg.silenceTimeout,
+        nearTaskLimit: now.timeIntervalSince(taskStartedAt) > 55)
+      switch decision {
+      case .wait: break
+      case .finish(let why): finishQuestion(reason: why)
+      case .cancel(let why): cancelAwake(reason: why)   // only said the wake phrase, then nothing
       }
     default:
       break
     }
   }
 
-  private func finishQuestion() {
+  private func finishQuestion(reason: String) {
     guard phase == .awake else { return }
     let q = currentQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+    diag("Question ended: \(reason) → “\(q.prefix(80))”")
     phase = .handoff
     onQuestion?(q)
   }
 
-  private func cancelAwake() {
+  private func cancelAwake(reason: String) {
     guard phase == .awake else { return }
+    diag("Wake cancelled: \(reason)")
     phase = .listening
     onWakeCancelled?()
     restartTaskIfNeeded()
@@ -473,6 +608,11 @@ final class WakeWordListener: ObservableObject {
       guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
             let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
       Task { @MainActor in self?.handleInterruption(type) }
+    })
+    // The engine stops itself when the input hardware/format changes (e.g. the glasses switch Bluetooth profiles
+    // when the camera stream starts). Without this the tap goes silent and every recognizer ends with "no speech".
+    observers.append(nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+      Task { @MainActor in self?.rebuildEngine(reason: "audio engine configuration changed") }
     })
     observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) { [weak self] note in
       guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
@@ -495,27 +635,62 @@ final class WakeWordListener: ObservableObject {
   }
 
   private func handleRouteChange(_ reason: AVAudioSession.RouteChangeReason) {
-    guard phase == .listening || phase == .awake, let cfg = config else { return }
+    guard phase == .listening || phase == .awake else { return }
+    let snap = AudioRoute.snapshot()
     switch reason {
     case .newDeviceAvailable, .oldDeviceUnavailable:
-      // Glasses connected/dropped: re-pick the HFP mic and restart the engine tap.
-      engine.stop()
-      engine.inputNode.removeTap(onBus: 0)
+      diag("Audio route changed (\(reason == .newDeviceAvailable ? "new device" : "device removed")) while \(phase == .awake ? "awake" : "listening"): \(snap.summary)")
+      rebuildEngine(reason: "audio route changed")
+    default:
+      routeSummary = snap.summary
+    }
+  }
+
+  /// Re-checks the shared mic tap after a route / engine change. If the engine is still running with the
+  /// same input format nothing is touched. Otherwise the tap is reinstalled and the recognizers restarted —
+  /// keeping the current phase (a question in progress stays in progress). Failures are retried a few
+  /// times before listening is given up.
+  private func rebuildEngine(reason: String) {
+    guard phase == .listening || phase == .awake, let cfg = config, !rebuildPending else { return }
+    let current = engine.inputNode.outputFormat(forBus: 0)
+    if engine.isRunning, current.sampleRate == tapSampleRate, current.channelCount == tapChannels {
+      routeSummary = AudioRoute.snapshot().summary
+      diag("\(reason): engine still running at \(Int(tapSampleRate)) Hz, left untouched")
+      return
+    }
+    rebuildPending = true
+    // Let the route settle first (Bluetooth profile switches take a moment).
+    let delay: UInt64 = rebuildAttempts == 0 ? 300_000_000 : UInt64(min(rebuildAttempts, 3)) * 700_000_000
+    Task { @MainActor in
+      try? await Task.sleep(nanoseconds: delay)
+      self.rebuildPending = false
+      guard self.phase == .listening || self.phase == .awake else { return }
+      if self.engine.isRunning { self.engine.stop() }
+      self.engine.inputNode.removeTap(onBus: 0)
       do {
         let snap = try AudioRoute.configure(allowPhoneFallback: cfg.allowPhoneFallback)
-        routeSummary = snap.summary
-        let format = engine.inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0 else { throw ListenerError.noAudioInput }
-        let box = self.box
-        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in box.append(buffer) }
-        engine.prepare()
-        try engine.start()
-        restartTaskIfNeeded()
+        self.routeSummary = snap.summary
+        try self.installTapAndStart()
+        self.rebuildAttempts = 0
+        self.diag("\(reason): mic restarted at \(Int(self.tapSampleRate)) Hz (\(snap.summary)); phase kept (\(self.phase == .awake ? "awake" : "listening"))")
+        // New audio format → new recognition requests. Keep the question in progress.
+        if self.phase == .awake {
+          self.wakeConsumed = true
+          self.lastChange = Date()
+          self.beginRecognitionTask()
+        } else {
+          self.restartTaskIfNeeded()
+        }
       } catch {
-        onProblem?(error.localizedDescription)
+        self.rebuildAttempts += 1
+        self.diag("\(reason): mic restart failed (attempt \(self.rebuildAttempts)/4): \(error.localizedDescription)")
+        if self.rebuildAttempts < 4 {
+          self.rebuildEngine(reason: reason)
+        } else {
+          self.rebuildAttempts = 0
+          self.onProblem?(error.localizedDescription)
+        }
       }
-    default:
-      routeSummary = AudioRoute.snapshot().summary
     }
   }
 }

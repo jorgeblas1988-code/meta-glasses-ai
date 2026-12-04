@@ -78,6 +78,7 @@ final class AssistantCoordinator: ObservableObject {
     listener.onWakeCancelled = { [weak self] in self?.wakeCancelled() }
     listener.onQuestion = { [weak self] q in self?.questionHeard(q) }
     listener.onProblem = { [weak self] msg in self?.fail(msg) }
+    listener.onDiagnostic = { [weak self] msg in self?.note("🔎 \(msg)") }
     listener.onNotice = { [weak self] msg in
       guard let self else { return }
       if msg != self.listenerNotice, let msg { self.note("ℹ️ \(msg)") }
@@ -280,6 +281,7 @@ final class AssistantCoordinator: ObservableObject {
   }
 
   private func wakeHeard() {
+    note("🔎 Wake heard — capturing the question (camera \(settings.includePhoto ? "starting" : "off"))")
     state = .heardWake
     if settings.playEarcon { AudioServicesPlaySystemSound(1113) }
     if settings.includePhoto {
@@ -299,6 +301,7 @@ final class AssistantCoordinator: ObservableObject {
   }
 
   private func questionHeard(_ question: String) {
+    note("🔎 Question captured (\(question.count) characters) — pausing the mic to answer")
     listener.stop()
     if punchListActive {
       sessionTask = Task { await handlePunchUtterance(question) }
@@ -750,7 +753,7 @@ final class AssistantCoordinator: ObservableObject {
 
   private func note(_ text: String) {
     log.insert(LogEntry(text: text), at: 0)
-    if log.count > 60 { log.removeLast(log.count - 60) }
+    if log.count > 150 { log.removeLast(log.count - 150) }
   }
 
   // MARK: - Send to JB

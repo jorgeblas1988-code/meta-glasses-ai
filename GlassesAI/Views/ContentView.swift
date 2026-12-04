@@ -141,7 +141,7 @@ struct ContentView: View {
   private var logCard: some View {
     card("Log") {
       if assistant.log.isEmpty { Text("—").foregroundStyle(.secondary) }
-      ForEach(assistant.log.prefix(12)) { e in
+      ForEach(assistant.log.prefix(30)) { e in
         Text("\(e.time.formatted(date: .omitted, time: .standard))  \(e.text)")
           .font(.caption2).frame(maxWidth: .infinity, alignment: .leading)
       }
