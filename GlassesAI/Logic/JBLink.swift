@@ -12,20 +12,47 @@ public struct JBLinkPayload: Equatable, Sendable {
     self.webhookURL = webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)
     self.webhookSecret = webhookSecret.trimmingCharacters(in: .whitespacesAndNewlines)
     self.githubToken = githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
-    self.repo = Self.normalizeRepo(repo)
+    // Empty repo stays empty so a merge can keep the existing Keychain value.
+    self.repo = repo.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   public static let defaultRepo = "jorgeblas1988-code/glasses-ai-inbox"
 
-  public var owner: String { repo.split(separator: "/").first.map(String.init) ?? "" }
-  public var repoName: String { repo.split(separator: "/").dropFirst().first.map(String.init) ?? "" }
+  public var resolvedRepo: String { Self.normalizeRepo(repo) }
+  public var owner: String { resolvedRepo.split(separator: "/").first.map(String.init) ?? "" }
+  public var repoName: String { resolvedRepo.split(separator: "/").dropFirst().first.map(String.init) ?? "" }
 
-  public var webhookReady: Bool {
+  public var webhookURLOK: Bool {
     guard let url = URL(string: webhookURL), let scheme = url.scheme, scheme.hasPrefix("http") else { return false }
-    return !webhookSecret.isEmpty
+    return true
   }
 
+  public var webhookReady: Bool { webhookURLOK && !webhookSecret.isEmpty }
+
   public var githubReady: Bool { !githubToken.isEmpty && !owner.isEmpty && !repoName.isEmpty }
+
+  /// Short status lines for Settings: "Webhook ready" / "Webhook missing secret" / "GitHub ready" / "GitHub missing".
+  public var webhookStatus: String {
+    if webhookReady { return "Webhook ready" }
+    if webhookURLOK && webhookSecret.isEmpty { return "Webhook missing secret" }
+    if !webhookURLOK && !webhookSecret.isEmpty { return "Webhook missing URL" }
+    return "Webhook missing"
+  }
+
+  public var githubStatus: String { githubReady ? "GitHub ready" : "GitHub missing" }
+
+  /// Empty fields in `self` (the imported payload) keep the values from `existing`.
+  public func merging(over existing: JBLinkPayload) -> JBLinkPayload {
+    func pick(_ imported: String, _ existing: String) -> String {
+      imported.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? existing : imported
+    }
+    return JBLinkPayload(
+      webhookURL: pick(webhookURL, existing.webhookURL),
+      webhookSecret: pick(webhookSecret, existing.webhookSecret),
+      githubToken: pick(githubToken, existing.githubToken),
+      repo: pick(repo, existing.repo)
+    )
+  }
 
   public static func normalizeRepo(_ raw: String) -> String {
     let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)

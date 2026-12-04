@@ -25,9 +25,16 @@ enum JBLinkStore {
   }
 
   static func importJSON(_ raw: String) throws -> JBLinkPayload {
-    let payload = try JBLinkPayload.parse(raw)
-    try save(payload)
-    return payload
+    let imported = try JBLinkPayload.parse(raw)
+    let merged = imported.merging(over: load())
+    try save(merged)
+    return merged
+  }
+
+  static func saveSecret(_ secret: String) throws {
+    var current = load()
+    current.webhookSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+    try save(current)
   }
 
   static func clear() {

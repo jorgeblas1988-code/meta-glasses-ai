@@ -1,10 +1,12 @@
 import SwiftUI
+import UIKit
 
 /// Settings > JB link: import from QR or paste, show only masked secrets, test the webhook.
 struct JBLinkSettingsView: View {
   @AppStorage(Keys.sendNonTrivialToJB) private var sendNonTrivialToJB = Defaults.sendNonTrivialToJB
   @State private var config = JBLinkStore.load()
   @State private var paste = ""
+  @State private var secretDraft = ""
   @State private var message: String?
   @State private var showScanner = false
   @State private var testing = false
@@ -13,16 +15,31 @@ struct JBLinkSettingsView: View {
 
   var body: some View {
     Section("JB link") {
-      Text("Sends “tell JB” requests and finished punch lists to your inbox. Everything below is stored in the Keychain, never in the app bundle.")
+      Text("Sends “tell JB” requests and finished punch lists to your inbox. Everything below is stored in the Keychain, never in the app bundle. The routine webhook secret isn't in the QR — paste it here from the Grok Bot routine panel.")
         .font(.footnote).foregroundStyle(.secondary)
 
-      if config.webhookReady || config.githubReady {
+      statusLine(config.webhookStatus, ready: config.webhookReady)
+      statusLine(config.githubStatus, ready: config.githubReady)
+
+      if !config.webhookURL.isEmpty || !config.githubToken.isEmpty || !config.webhookSecret.isEmpty {
         labeled("Webhook", config.maskedURL())
         labeled("Secret", config.maskedSecret())
         labeled("GitHub token", config.maskedToken())
-        labeled("Repo", config.repo)
+        labeled("Repo", config.resolvedRepo)
       } else {
         Text("Not configured yet.").font(.footnote).foregroundStyle(.secondary)
+      }
+
+      VStack(alignment: .leading, spacing: 8) {
+        SecureField("Webhook secret", text: $secretDraft)
+          .textInputAutocapitalization(.never).autocorrectionDisabled()
+          .textContentType(.password)
+        HStack {
+          Button("Paste") { pasteSecretFromClipboard() }
+          Button("Save secret") { saveSecret() }
+            .disabled(secretDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .buttonStyle(.bordered)
       }
 
       HStack {
@@ -53,13 +70,13 @@ struct JBLinkSettingsView: View {
         .disabled(testing || !config.webhookReady)
         .buttonStyle(.borderedProminent)
       if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
-      if config.webhookReady || config.githubReady {
+      if config.webhookReady || config.githubReady || !config.webhookSecret.isEmpty {
         Button("Remove JB link", role: .destructive) { clear() }
       }
     }
     .onAppear {
       config = JBLinkStore.load()
-      repoDraft = config.repo
+      repoDraft = config.resolvedRepo
     }
     .sheet(isPresented: $showScanner) {
       NavigationStack {
@@ -75,18 +92,45 @@ struct JBLinkSettingsView: View {
     }
   }
 
+  private func statusLine(_ text: String, ready: Bool) -> some View {
+    Label(text, systemImage: ready ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+      .foregroundStyle(ready ? .green : .orange)
+      .font(.subheadline.weight(.semibold))
+  }
+
   private func labeled(_ title: String, _ value: String) -> some View {
     LabeledContent(title) { Text(value.isEmpty ? "—" : value).foregroundStyle(.secondary) }
+  }
+
+  private func pasteSecretFromClipboard() {
+    let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if text.isEmpty {
+      message = "The clipboard is empty."
+      return
+    }
+    secretDraft = text
+    message = "Secret pasted. Tap Save secret to store it in the Keychain."
+  }
+
+  private func saveSecret() {
+    let secret = secretDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !secret.isEmpty else { return }
+    do {
+      try JBLinkStore.saveSecret(secret)
+      secretDraft = ""
+      config = JBLinkStore.load()
+      message = "Secret saved. \(config.webhookStatus). \(config.githubStatus)."
+    } catch { message = error.localizedDescription }
   }
 
   private func importJSON(_ raw: String) {
     do {
       let payload = try JBLinkStore.importJSON(raw)
       config = payload
-      repoDraft = payload.repo
+      repoDraft = payload.resolvedRepo
       paste = ""
       showPaste = false
-      message = "Imported. Webhook \(payload.webhookReady ? "ready" : "missing"), GitHub \(payload.githubReady ? "ready" : "missing")."
+      message = "Imported. \(payload.webhookStatus). \(payload.githubStatus)."
     } catch {
       message = error.localizedDescription
     }
@@ -120,7 +164,8 @@ struct JBLinkSettingsView: View {
   private func clear() {
     JBLinkStore.clear()
     config = JBLinkStore.load()
-    repoDraft = config.repo
+    repoDraft = config.resolvedRepo
+    secretDraft = ""
     message = "JB link removed from the Keychain."
   }
 }

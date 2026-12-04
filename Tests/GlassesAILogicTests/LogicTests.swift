@@ -187,4 +187,52 @@ final class JBLinkTests: XCTestCase {
     XCTAssertEqual(PunchList.siteSlug(nil), "untitled")
     XCTAssertEqual(PunchList.siteSlug("  "), "untitled")
   }
+
+  func testJBLinkMergeKeepsExistingSecret() throws {
+    let existing = JBLinkPayload(
+      webhookURL: "https://old.example/hook",
+      webhookSecret: "pasted-secret",
+      githubToken: "old-token",
+      repo: "old/repo"
+    )
+    let imported = try JBLinkPayload.parse("""
+    {"v":1,"webhookURL":"https://new.example/hook","webhookSecret":"","githubToken":"new-token","repo":"jorgeblas1988-code/glasses-ai-inbox"}
+    """)
+    let merged = imported.merging(over: existing)
+    XCTAssertEqual(merged.webhookURL, "https://new.example/hook")
+    XCTAssertEqual(merged.webhookSecret, "pasted-secret")
+    XCTAssertEqual(merged.githubToken, "new-token")
+    XCTAssertEqual(merged.repo, "jorgeblas1988-code/glasses-ai-inbox")
+    XCTAssertTrue(merged.webhookReady)
+    XCTAssertEqual(merged.webhookStatus, "Webhook ready")
+    XCTAssertEqual(merged.githubStatus, "GitHub ready")
+  }
+
+  func testJBLinkMergeEmptyImportKeepsAllExisting() throws {
+    let existing = JBLinkPayload(
+      webhookURL: "https://keep.example/hook",
+      webhookSecret: "keep-secret",
+      githubToken: "keep-token",
+      repo: "keep/repo"
+    )
+    let imported = try JBLinkPayload.parse("""
+    {"v":1,"webhookURL":"https://keep.example/hook","webhookSecret":"","githubToken":"","repo":""}
+    """)
+    let merged = imported.merging(over: existing)
+    XCTAssertEqual(merged.webhookSecret, "keep-secret")
+    XCTAssertEqual(merged.githubToken, "keep-token")
+    XCTAssertEqual(merged.repo, "keep/repo")
+  }
+
+  func testJBLinkStatusMissingSecret() {
+    let p = JBLinkPayload(
+      webhookURL: "https://example.com/hook",
+      webhookSecret: "",
+      githubToken: "",
+      repo: ""
+    )
+    XCTAssertEqual(p.webhookStatus, "Webhook missing secret")
+    XCTAssertEqual(p.githubStatus, "GitHub missing")
+    XCTAssertFalse(p.webhookReady)
+  }
 }
