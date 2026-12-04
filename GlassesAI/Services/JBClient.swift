@@ -22,12 +22,12 @@ enum JBClientError: LocalizedError {
 @MainActor
 final class JBClient: ObservableObject {
   static let shared = JBClient()
-  static let pollInterval: TimeInterval = 10
-  static let pollWindow: TimeInterval = 15 * 60
 
   @Published private(set) var inbox: [JBInboxItem] = []
   @Published private(set) var pending: [JBPendingRequest] = []
   @Published var lastTestStatus: String?
+  /// Called (on the main actor) with replies that just arrived, so the app can play a tone and speak them.
+  var onReplies: (([JBInboxItem]) -> Void)?
 
   var session: URLSession = .shared
   private let storeRoot: URL
@@ -56,17 +56,18 @@ final class JBClient: ObservableObject {
   // MARK: - Webhook
 
   @discardableResult
-  func sendCommand(text: String, type: String = "command") async throws -> UUID {
+  func sendCommand(text: String, type: String = "command", routed: String? = nil) async throws -> UUID {
     let config = JBLinkStore.load()
     guard config.webhookReady else { throw JBClientError.webhookNotConfigured }
     let requestId = UUID()
     let sentAt = Date()
-    let body: [String: Any] = [
+    var body: [String: Any] = [
       "type": type,
       "text": text,
       "requestId": requestId.uuidString,
       "sentAt": ISO8601DateFormatter().string(from: sentAt),
     ]
+    if let routed { body["routed"] = routed }       // "auto" = the app decided this was a work question
     _ = try await postWebhook(body, config: config)
     enqueuePending(JBPendingRequest(id: requestId, type: type, text: text, sentAt: sentAt))
     return requestId
@@ -113,6 +114,14 @@ final class JBClient: ObservableObject {
     return requestId
   }
 
+  /// Live punch-list batch: no pending reply is expected (JB works on it quietly), so nothing is enqueued.
+  func sendPunchListItemsNotice(path: String, plan: LiveBatchPlan, itemCount: Int, site: String?) async throws {
+    let config = JBLinkStore.load()
+    guard config.webhookReady else { throw JBClientError.webhookNotConfigured }
+    let body = LiveBatchPlanner.webhookBody(requestID: UUID(), path: path, plan: plan, site: site, itemCount: itemCount)
+    _ = try await postWebhook(body, config: config)
+  }
+
   private func postWebhook(_ body: [String: Any], config: JBLinkPayload) async throws -> Int {
     guard let url = URL(string: config.webhookURL) else { throw JBClientError.webhookNotConfigured }
     var req = URLRequest(url: url, timeoutInterval: 20)
@@ -136,65 +145,93 @@ final class JBClient: ObservableObject {
 
   // MARK: - GitHub punch-list upload
 
-  /// Uploads photos (resized) then `list.json`. Retries with backoff. Does not delete the local copy.
-  func uploadPunchList(_ list: PunchList, photos: (UUID, String) -> Data?) async throws -> String {
+  struct UploadResult {
+    var path: String
+    /// itemId → remote photo name uploaded by THIS call.
+    var uploadedPhotos: [UUID: String]
+  }
+
+  /// Final upload: photos not already on GitHub (live batches pushed most of them), then `list.json`
+  /// (overwritten if a live batch already created it). Same folder as the live batches. Retries with backoff.
+  /// Does not delete the local copy.
+  func uploadPunchList(_ list: PunchList, photos: (UUID, String) -> Data?) async throws -> UploadResult {
     let config = JBLinkStore.load()
     guard config.githubReady else { throw JBClientError.githubNotConfigured }
     let folder = "punchlists/\(list.uploadFolderName())"
+    let state = list.liveSync ?? LiveSyncState()
+    var uploaded: [UUID: String] = [:]
     for item in list.items {
-      let localName = item.photoFileNames.first
-      let remoteName = "item-\(item.number).jpg"
-      if let localName, let data = photos(list.id, localName) {
-        let jpeg = JPEGPrep.prepared(data)
-        try await putGitHubFile(
-          path: "\(folder)/\(remoteName)",
-          data: jpeg,
-          message: "Add \(remoteName) for \(folder)",
-          config: config
-        )
-      }
+      guard let localName = item.photoFileNames.first, let remoteName = LiveBatchPlanner.remotePhotoName(item) else { continue }
+      if state.photos[item.id.uuidString] == remoteName { continue }          // already pushed live
+      guard let data = photos(list.id, localName) else { continue }
+      try await putGitHubFile(
+        path: "\(folder)/\(remoteName)",
+        data: JPEGPrep.prepared(data),
+        message: "Add \(remoteName) for \(folder)",
+        config: config
+      )
+      uploaded[item.id] = remoteName
     }
-    let json = try Self.remoteListJSON(for: list)
+    let json = try PunchListRemote.listJSON(for: list)
     try await putGitHubFile(
       path: "\(folder)/list.json",
       data: json,
       message: "Add list.json for \(folder)",
-      config: config
+      config: config,
+      overwrite: state.folder != nil
+    )
+    return UploadResult(path: folder, uploadedPhotos: uploaded)
+  }
+
+  /// Live batch while the list is still being recorded: NEW photos only, then the list-so-far as list.json.
+  /// Two quick attempts per file (the next 90 s cycle is the retry). Throws on failure; `partial` photos that did
+  /// get up are reported through `onPhotoUploaded` so they are not sent again.
+  func uploadLiveBatch(
+    _ list: PunchList,
+    folderLeaf: String,
+    plan: LiveBatchPlan,
+    photos: (UUID, String) -> Data?,
+    onPhotoUploaded: (LiveBatchPlan.PhotoUpload) -> Void
+  ) async throws -> String {
+    let config = JBLinkStore.load()
+    guard config.githubReady else { throw JBClientError.githubNotConfigured }
+    let folder = "punchlists/\(folderLeaf)"
+    let existing = list.liveSync?.folder != nil
+    for upload in plan.photoUploads {
+      guard let item = list.items.first(where: { $0.id == upload.itemID }),
+            let localName = item.photoFileNames.first,
+            let data = photos(list.id, localName) else { continue }
+      try await putGitHubFile(
+        path: "\(folder)/\(upload.remoteName)",
+        data: JPEGPrep.prepared(data),
+        message: "Add \(upload.remoteName) for \(folder)",
+        config: config,
+        overwrite: false,
+        attempts: 2
+      )
+      onPhotoUploaded(upload)
+    }
+    try await putGitHubFile(
+      path: "\(folder)/list.json",
+      data: try PunchListRemote.listJSON(for: list),
+      message: "Update list.json for \(folder)",
+      config: config,
+      overwrite: existing,
+      attempts: 2
     )
     return folder
   }
 
-  static func remoteListJSON(for list: PunchList) throws -> Data {
-    let iso = ISO8601DateFormatter()
-    iso.formatOptions = [.withInternetDateTime]
-    let items: [[String: Any]] = list.items.map { item in
-      var d: [String: Any] = [
-        "n": item.number,
-        "description": item.description.isEmpty ? item.rawTranscript : item.description,
-        "rawTranscript": item.rawTranscript,
-        "timestamp": iso.string(from: item.createdAt),
-      ]
-      if let c = item.controller { d["controller"] = c }
-      if let s = item.station { d["station"] = s }
-      if !item.photoFileNames.isEmpty { d["photo"] = "item-\(item.number).jpg" }
-      return d
-    }
-    var obj: [String: Any] = [
-      "startedAt": iso.string(from: list.startedAt),
-      "items": items,
-    ]
-    if let ended = list.endedAt { obj["endedAt"] = iso.string(from: ended) }
-    if let site = list.site { obj["site"] = site }
-    return try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
-  }
-
-  private func putGitHubFile(path: String, data: Data, message: String, config: JBLinkPayload) async throws {
+  private func putGitHubFile(
+    path: String, data: Data, message: String, config: JBLinkPayload,
+    overwrite: Bool = false, attempts: Int = 5
+  ) async throws {
     var lastError: Error = JBClientError.network("upload failed")
     var delay: UInt64 = 1_000_000_000
-    for attempt in 0..<5 {
+    for attempt in 0..<max(1, attempts) {
       if attempt > 0 { try? await Task.sleep(nanoseconds: delay); delay = min(delay * 2, 16_000_000_000) }
       do {
-        try await putGitHubFileOnce(path: path, data: data, message: message, config: config)
+        try await putGitHubFileOnce(path: path, data: data, message: message, config: config, overwrite: overwrite)
         return
       } catch {
         lastError = error
@@ -203,18 +240,37 @@ final class JBClient: ObservableObject {
     throw lastError
   }
 
-  private func putGitHubFileOnce(path: String, data: Data, message: String, config: JBLinkPayload) async throws {
+  /// SHA of an existing file (needed to overwrite it), nil if it doesn't exist.
+  private func gitHubFileSHA(path: String, config: JBLinkPayload) async throws -> String? {
+    guard let url = Self.contentsURL(config: config, path: path) else { throw JBClientError.githubNotConfigured }
+    var req = URLRequest(url: url, timeoutInterval: 20)
+    req.httpMethod = "GET"
+    applyGitHubHeaders(&req, token: config.githubToken, acceptRaw: false)
+    let (data, response): (Data, URLResponse)
+    do { (data, response) = try await session.data(for: req) } catch { throw JBClientError.network(error.localizedDescription) }
+    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+    if status == 404 { return nil }
+    guard (200..<300).contains(status) else { throw JBClientError.http(status: status, message: "") }
+    return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["sha"] as? String
+  }
+
+  private static func contentsURL(config: JBLinkPayload, path: String) -> URL? {
     let encodedPath = path.split(separator: "/").map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }.joined(separator: "/")
-    guard let url = URL(string: "https://api.github.com/repos/\(config.owner)/\(config.repoName)/contents/\(encodedPath)") else {
-      throw JBClientError.githubNotConfigured
-    }
+    return URL(string: "https://api.github.com/repos/\(config.owner)/\(config.repoName)/contents/\(encodedPath)")
+  }
+
+  private func putGitHubFileOnce(path: String, data: Data, message: String, config: JBLinkPayload, overwrite: Bool, sha: String? = nil) async throws {
+    guard let url = Self.contentsURL(config: config, path: path) else { throw JBClientError.githubNotConfigured }
+    var knownSHA = sha
+    if overwrite, knownSHA == nil { knownSHA = try await gitHubFileSHA(path: path, config: config) }
     var req = URLRequest(url: url, timeoutInterval: 30)
     req.httpMethod = "PUT"
     applyGitHubHeaders(&req, token: config.githubToken, acceptRaw: false)
-    let body: [String: Any] = [
+    var body: [String: Any] = [
       "message": message,
       "content": data.base64EncodedString(),
     ]
+    if let knownSHA { body["sha"] = knownSHA }
     req.httpBody = try JSONSerialization.data(withJSONObject: body)
     let (respData, response): (Data, URLResponse)
     do {
@@ -223,6 +279,11 @@ final class JBClient: ObservableObject {
       throw JBClientError.network(error.localizedDescription)
     }
     let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+    // 422/409 on a create = the file already exists (e.g. item number reused after an undo): fetch its sha, overwrite once.
+    if (status == 422 || status == 409), knownSHA == nil,
+       let existing = try? await gitHubFileSHA(path: path, config: config) {
+      return try await putGitHubFileOnce(path: path, data: data, message: message, config: config, overwrite: false, sha: existing)
+    }
     guard (200..<300).contains(status) else {
       let msg = (try? JSONSerialization.jsonObject(with: respData) as? [String: Any]).flatMap { $0["message"] as? String } ?? ""
       throw JBClientError.http(status: status, message: msg)
@@ -265,6 +326,7 @@ final class JBClient: ObservableObject {
     if !delivered.isEmpty {
       persistInbox()
       persistPending()
+      onReplies?(delivered)
     }
     return delivered
   }
@@ -278,14 +340,15 @@ final class JBClient: ObservableObject {
     if pollTask != nil { return }
     beginBackground()
     pollTask = Task { [weak self] in
-      let deadline = Date().addingTimeInterval(Self.pollWindow)
       while !Task.isCancelled {
         guard let self else { break }
         _ = await self.pollOnce()
         self.pending = self.pending.filter { !$0.isExpired }
         self.persistPending()
-        if self.pending.isEmpty || Date() >= deadline { break }
-        try? await Task.sleep(nanoseconds: UInt64(Self.pollInterval * 1_000_000_000))
+        if self.pending.isEmpty { break }
+        // Every 5 s for the first 5 minutes after a request, then every 10 s (requests expire after 15 minutes).
+        let wait = JBPollPolicy.interval(pendingSentAt: self.pending.map(\.sentAt))
+        try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
       }
       await MainActor.run { [weak self] in
         self?.pollTask = nil

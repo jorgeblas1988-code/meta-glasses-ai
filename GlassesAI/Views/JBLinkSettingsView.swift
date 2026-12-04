@@ -10,6 +10,7 @@ struct JBLinkSettingsView: View {
   @Binding var scannerError: String?
 
   @AppStorage(Keys.sendNonTrivialToJB) private var sendNonTrivialToJB = Defaults.sendNonTrivialToJB
+  @AppStorage(Keys.routeWorkToJB) private var routeWorkToJB = Defaults.routeWorkToJB
   @State private var config = JBLinkStore.load()
   @State private var paste = ""
   @State private var secretDraft = ""
@@ -70,6 +71,10 @@ struct JBLinkSettingsView: View {
         Button("Save repo") { saveRepo() }
           .disabled(repoDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       }
+
+      Toggle("Send work questions to JB", isOn: $routeWorkToJB)
+      Text("When this is on (the default), questions about your own work — schedule, email and messages, properties and sites, controllers, stations, meters, water use, work orders, punch lists, Nissho, reminders — go to JB automatically, and the assistant says “Asking JB” right away. General knowledge, what the glasses see, and quick chat stay with Grok. “Tell JB / Ask JB / Pregúntale a JB” always goes to JB; “Ask Grok …” always stays with Grok. JB's reply plays a short tone and is read aloud when it arrives.")
+        .font(.footnote).foregroundStyle(.secondary)
 
       Toggle("Send non-trivial requests to JB", isOn: $sendNonTrivialToJB)
       Text("When this is on, longer or action-y questions (“email…”, “remind…”) are sent to JB. Quick questions like “what am I looking at?” still go to the selected AI. “Hey JB, tell JB …” always goes to JB.")

@@ -187,7 +187,7 @@ final class GlassesManager: ObservableObject {
   /// Starts a short-lived camera stream. Call ONLY while the microphone / speech recognition is stopped
   /// (the Bluetooth Classic stream and the HFP mic share the link and starve each other).
   func beginCapture(sessionTimeout: TimeInterval = 6) async {
-    frames.clear()
+    frames.begin()
     streamFailed = false
     captureStartedAt = Date()
     diag("Camera: starting stream")
@@ -222,31 +222,32 @@ final class GlassesManager: ObservableObject {
 
   /// Start stream → first frame → stop stream, all within `totalTimeout` seconds (a failure never delays the
   /// answer by much more than that). Mic / speech recognition must be stopped by the caller.
-  func capturePhoto(totalTimeout: TimeInterval = 3.0) async -> Data? {
+  func capturePhoto(totalTimeout: TimeInterval = 3.0) async -> CapturedFrame? {
     let started = Date()
     await beginCapture(sessionTimeout: min(2.0, totalTimeout))
     let remaining = max(0.5, totalTimeout - Date().timeIntervalSince(started))
     return await endCapture(waitForFirstFrame: remaining)
   }
 
-  /// Stops the stream and returns the most recent frame as JPEG (nil if no frame arrived).
+  /// Stops the stream and returns the newest frame captured during THIS capture (nil if none arrived).
+  /// The frame store is wiped, so the frame can never be returned twice.
   /// If the stream was started moments ago, waits briefly for the first frame.
-  func endCapture(waitForFirstFrame: TimeInterval = 4.0) async -> Data? {
-    if camera != nil, frames.latest() == nil {
+  func endCapture(waitForFirstFrame: TimeInterval = 4.0) async -> CapturedFrame? {
+    if camera != nil, !frames.hasFrame() {
       let deadline = Date().addingTimeInterval(waitForFirstFrame)
-      while frames.latest() == nil, Date() < deadline, camera != nil, !streamFailed {
+      while !frames.hasFrame(), Date() < deadline, camera != nil, !streamFailed {
         try? await Task.sleep(nanoseconds: 100_000_000)
       }
     }
-    let jpeg = frames.latest()
+    let frame = frames.finish()
     let took = String(format: "%.1f", Date().timeIntervalSince(captureStartedAt))
-    if let jpeg {
-      diag("Camera: frame received (\(jpeg.count / 1024) KB) \(took) s after start; stopping stream")
+    if let frame {
+      diag("Camera: frame received (\(frame.jpeg.count / 1024) KB) \(took) s after start; stopping stream")
     } else {
       diag("Camera: no frame after \(took) s\(streamFailed ? " (stream error)" : ""); stopping stream")
     }
     stopCamera()
-    return jpeg
+    return frame
   }
 
   func stopCamera() {
@@ -300,25 +301,53 @@ final class GlassesManager: ObservableObject {
   }
 }
 
-/// Thread-safe holder for the newest JPEG frame (written from the SDK's callback thread).
+/// Thread-safe holder for the newest JPEG frame of the CURRENT capture (written from the SDK's callback thread).
+/// Frames are only accepted between `begin()` and `finish()`; every frame carries its capture time, and nothing
+/// survives `finish()` — a later request can never pick up an earlier request's frame.
 final class FrameStore: @unchecked Sendable {
   private let lock = NSLock()
   private var jpeg: Data?
   private var preview: UIImage?
+  private var capturedAt: Date?
+  private var size = CGSize.zero
+  private var accepting = false
   private var lastConvert = Date.distantPast
 
-  func clear() { lock.lock(); jpeg = nil; preview = nil; lastConvert = .distantPast; lock.unlock() }
+  /// Wipes any old frame and starts accepting new ones.
+  func begin() {
+    lock.lock(); defer { lock.unlock() }
+    jpeg = nil; preview = nil; capturedAt = nil; size = .zero; lastConvert = .distantPast; accepting = true
+  }
+
+  /// Returns the newest frame of this capture and wipes the store.
+  func finish() -> CapturedFrame? {
+    lock.lock(); defer { lock.unlock() }
+    accepting = false
+    defer { jpeg = nil; preview = nil; capturedAt = nil; size = .zero }
+    guard let jpeg, let capturedAt else { return nil }
+    return CapturedFrame(jpeg: jpeg, capturedAt: capturedAt, width: Int(size.width), height: Int(size.height))
+  }
+
+  func clear() {
+    lock.lock(); defer { lock.unlock() }
+    jpeg = nil; preview = nil; capturedAt = nil; size = .zero; accepting = false; lastConvert = .distantPast
+  }
 
   func shouldConvertNow() -> Bool {
     lock.lock(); defer { lock.unlock() }
+    guard accepting else { return false }
     let now = Date()
     if now.timeIntervalSince(lastConvert) < 0.3 { return false }
     lastConvert = now
     return true
   }
 
-  func store(_ data: Data, preview image: UIImage) { lock.lock(); jpeg = data; preview = image; lock.unlock() }
-  func latest() -> Data? { lock.lock(); defer { lock.unlock() }; return jpeg }
+  func store(_ data: Data, preview image: UIImage) {
+    lock.lock(); defer { lock.unlock() }
+    guard accepting else { return }
+    jpeg = data; preview = image; capturedAt = Date(); size = image.size
+  }
+  func hasFrame() -> Bool { lock.lock(); defer { lock.unlock() }; return jpeg != nil }
   func latestPreview() -> UIImage? { lock.lock(); defer { lock.unlock() }; return preview }
 }
 

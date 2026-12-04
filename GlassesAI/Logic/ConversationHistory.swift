@@ -17,10 +17,14 @@ public struct ConversationHistory: Sendable {
     return turns
   }
 
-  public mutating func add(question: String, answer: String, now: Date = Date()) {
+  /// Stands in for an answer that described a photo. The description itself is never replayed: the model
+  /// would parrot an old scene as if it were the current view.
+  public static let photoAnswerPlaceholder = "(I answered that from a photo that is gone now.)"
+
+  public mutating func add(question: String, answer: String, hadPhoto: Bool = false, now: Date = Date()) {
     _ = recent(now: now)
     turns.append(ChatTurn(role: "user", text: question))
-    turns.append(ChatTurn(role: "assistant", text: answer))
+    turns.append(ChatTurn(role: "assistant", text: hadPhoto ? Self.photoAnswerPlaceholder : answer))
     if turns.count > maxTurns { turns.removeFirst(turns.count - maxTurns) }
     lastActivity = now
   }

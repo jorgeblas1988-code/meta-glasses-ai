@@ -42,10 +42,21 @@ final class AssistantCoordinator: ObservableObject {
     let text: String
   }
 
-  @Published private(set) var state: State = .off
+  @Published private(set) var state: State = .off {
+    didSet {
+      switch state {
+      case .listening, .off, .failed:
+        endKeepAlive()
+        if !queuedReplies.isEmpty { drainReplyQueueSoon() }
+      default: break
+      }
+    }
+  }
   @Published private(set) var lastQuestion = ""
   @Published private(set) var lastAnswer = ""
+  /// The exact photo sent with the last request (nil = no image was attached).
   @Published private(set) var lastImage: UIImage?
+  @Published private(set) var lastImageCaption = ""
   @Published private(set) var log: [LogEntry] = []
   /// Shown after the status, e.g. "English only — Spanish recognizer couldn't start". nil when all is well.
   @Published private(set) var listenerNotice: String?
@@ -71,9 +82,18 @@ final class AssistantCoordinator: ObservableObject {
   private var resumeWakeWordAfterPunch = false
   private var sessionTask: Task<Void, Never>?
   private var punchTimerTask: Task<Void, Never>?
+  private var liveSyncTask: Task<Void, Never>?
+  private var lastLiveSync: Date?
+  private var liveSyncWarnedUnconfigured = false
   private var audioInterrupted = false
   private var audioObservers: [NSObjectProtocol] = []
   private var lastQuestionLanguage: String?
+  /// When the current spoken/typed question ended; a camera frame must be captured after this.
+  private var questionEndedAt: Date?
+  /// True from "Start listening" until the user taps Stop: the app keeps (re)starting wake listening on its own.
+  private var wantListening = false
+  private var appPhase: ScenePhase = .active
+  private var keepAliveTask = UIBackgroundTaskIdentifier.invalid
   private var rejectedKeyFingerprint: Int?
 
   init(glasses: GlassesManager) {
@@ -81,7 +101,7 @@ final class AssistantCoordinator: ObservableObject {
     listener.onWake = { [weak self] in self?.wakeHeard() }
     listener.onWakeCancelled = { [weak self] in self?.wakeCancelled() }
     listener.onQuestion = { [weak self] q in self?.questionHeard(q) }
-    listener.onProblem = { [weak self] msg in self?.fail(msg) }
+    listener.onProblem = { [weak self] msg in self?.listenerProblem(msg) }
     glasses.onDiagnostic = { [weak self] msg in self?.note("🔎 \(msg)") }
     listener.onDiagnostic = { [weak self] msg in self?.note("🔎 \(msg)") }
     listener.onNotice = { [weak self] msg in
@@ -89,6 +109,7 @@ final class AssistantCoordinator: ObservableObject {
       if msg != self.listenerNotice, let msg { self.note("ℹ️ \(msg)") }
       self.listenerNotice = msg
     }
+    jb.onReplies = { [weak self] items in self?.jbRepliesArrived(items) }
     observeAudioSession()
     reloadLists()
     jb.startPollingIfNeeded()
@@ -131,6 +152,7 @@ final class AssistantCoordinator: ObservableObject {
     settings = AppSettings.load()
     resumeListening = true
     resumeWakeWordAfterPunch = false
+    wantListening = true
     state = .starting
     UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
     sessionTask = Task {
@@ -140,6 +162,8 @@ final class AssistantCoordinator: ObservableObject {
   }
 
   func stop() {
+    wantListening = false
+    note("🔎 Listening stopped — you tapped Stop")
     if punchListActive {
       sessionTask = Task { await finishPunchList(spoken: punchStopSummary(), resumeWakeWord: false) }
       return
@@ -190,6 +214,18 @@ final class AssistantCoordinator: ObservableObject {
   }
 
   func scenePhaseDidChange(_ phase: ScenePhase) {
+    if phase != appPhase {
+      let name = phase == .active ? "foreground" : phase == .background ? "background" : "inactive"
+      note("🔎 App \(name) — state: \(state.label)\(state.isRunning ? ", mic \(listener.phase == .stopped ? "stopped" : "running")" : "")")
+      if phase == .background, state.isRunning || punchListActive { beginKeepAlive("moving to the background") }
+      if phase != .active { liveSyncIfDue(force: true, reason: "app left the foreground") }
+    }
+    appPhase = phase
+    if phase == .active, wantListening, !punchListActive, state.isFailed, sessionTask == nil || sessionTask?.isCancelled == true {
+      note("🔎 Back in the foreground after listening failed — restarting")
+      state = .starting
+      sessionTask = Task { await startListening(mode: .wakeWord) }
+    }
     if phase == .active {
       jb.sceneBecameActive()
       Task { await self.retryPendingUploads(speakResult: self.state.isRunning); await self.speakNewJBReplies() }
@@ -204,7 +240,7 @@ final class AssistantCoordinator: ObservableObject {
       guard state == .listening || state == .off else { return }
       settings = AppSettings.load()
       sessionTask = Task {
-        if state == .listening { listener.stop() }
+        if state == .listening { listener.stop(reason: "typed question") }
         await handlePunchUtterance(q)
       }
       return
@@ -212,8 +248,9 @@ final class AssistantCoordinator: ObservableObject {
     guard state == .off || state == .listening else { return }
     settings = AppSettings.load()
     resumeListening = (state == .listening)
+    questionEndedAt = Date()
     sessionTask = Task {
-      if state == .listening { listener.stop() }
+      if state == .listening { listener.stop(reason: "typed question") }
       await answer(question: q)
     }
   }
@@ -249,15 +286,38 @@ final class AssistantCoordinator: ObservableObject {
     }
   }
 
+  private enum StartOutcome { case started, fatal, retry(String) }
+
+  /// Starts listening and, if the audio system isn't ready (common right after a lock, a call, or when starting
+  /// from the background), keeps retrying for about a minute instead of giving up on the first error.
   private func startListening(mode: WakeWordListener.ListenMode) async {
-    guard !Task.isCancelled else { return }
+    let maxAttempts = 12
+    for attempt in 1...maxAttempts {
+      guard !Task.isCancelled else { return }
+      switch await startListeningOnce(mode: mode) {
+      case .started, .fatal:
+        return
+      case .retry(let why):
+        if attempt == maxAttempts {
+          fail("Couldn't restart listening: \(why)")
+          return
+        }
+        let delay = min(5, 1 + attempt)
+        note("🔎 Couldn't (re)start listening — \(why). App is \(appPhase == .active ? "in the foreground" : "in the background"). Retry \(attempt)/\(maxAttempts - 1) in \(delay) s")
+        try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
+      }
+    }
+  }
+
+  private func startListeningOnce(mode: WakeWordListener.ListenMode) async -> StartOutcome {
+    guard !Task.isCancelled else { return .fatal }
     settings = AppSettings.load()
     // Punch list can run offline (items saved as pending). Wake-word Q&A needs a key.
     if mode == .wakeWord {
       let cfg = settings.activeConfig
       if cfg.apiKey?.isEmpty != false {
         fail("No \(settings.provider.shortName) API key saved. Open Settings and add one.")
-        return
+        return .fatal
       }
     }
     do {
@@ -279,9 +339,47 @@ final class AssistantCoordinator: ObservableObject {
       } else {
         note("Listening (no wake phrase) — \(listener.routeSummary)")
       }
+      return .started
     } catch {
-      fail(error.localizedDescription)
+      // Permissions / empty wake phrase / no recognizer can't fix themselves; audio-route problems usually can.
+      if let le = error as? WakeWordListener.ListenerError {
+        if case .noAudioInput = le { return .retry(error.localizedDescription) }
+        fail(error.localizedDescription)
+        return .fatal
+      }
+      return .retry(error.localizedDescription)
     }
+  }
+
+  /// The listener gave up (mic couldn't restart, recognition kept failing). In wake mode that is not a reason to
+  /// stop for good: log it and try again.
+  private func listenerProblem(_ message: String) {
+    guard wantListening, !punchListActive else { fail(message); return }
+    note("🔎 Listening stopped — \(message). App is \(appPhase == .active ? "in the foreground" : "in the background"); restarting")
+    sessionTask?.cancel()
+    listener.stop(reason: "listener problem: \(message)")
+    state = .starting
+    sessionTask = Task { await startListening(mode: .wakeWord) }
+  }
+
+  // MARK: - Background keep-alive
+
+  /// Holds a background-task assertion while a question is being answered (mic stopped, network call,
+  /// speaking, restarting the mic) so iOS doesn't suspend the app between "question heard" and "listening again".
+  private func beginKeepAlive(_ why: String) {
+    guard keepAliveTask == .invalid else { return }
+    keepAliveTask = UIApplication.shared.beginBackgroundTask(withName: "glasses-ai-\(why)") { [weak self] in
+      Task { @MainActor in
+        self?.note("🔎 iOS is about to suspend the app while it was \(why) (background time ran out)")
+        self?.endKeepAlive()
+      }
+    }
+  }
+
+  private func endKeepAlive() {
+    guard keepAliveTask != .invalid else { return }
+    UIApplication.shared.endBackgroundTask(keepAliveTask)
+    keepAliveTask = .invalid
   }
 
   private func wakeHeard() {
@@ -289,7 +387,7 @@ final class AssistantCoordinator: ObservableObject {
     // question is captured first with the mic untouched. The photo (if wanted) is taken after the question ends.
     note("🔎 Wake heard — capturing the question (camera stays off while listening)")
     state = .heardWake
-    if settings.playEarcon { AudioServicesPlaySystemSound(1113) }
+    if settings.playEarcon { Earcon.playListening() }
   }
 
   private func wakeCancelled() {
@@ -303,8 +401,10 @@ final class AssistantCoordinator: ObservableObject {
   }
 
   private func questionHeard(_ question: String) {
+    questionEndedAt = Date()
     note("🔎 Question captured (\(question.count) characters) — pausing the mic to answer")
-    listener.stop()
+    beginKeepAlive("answering")
+    listener.stop(reason: "question captured, answering (it listens again afterwards)")
     if punchListActive {
       sessionTask = Task { await handlePunchUtterance(question) }
       return
@@ -322,7 +422,8 @@ final class AssistantCoordinator: ObservableObject {
     sessionTask = Task { await answer(question: question) }
   }
 
-  private func answer(question: String) async {
+  private func answer(question originalQuestion: String) async {
+    var question = originalQuestion
     state = .thinking
     lastQuestion = question
     lastQuestionLanguage = detectLanguage(question)
@@ -337,6 +438,26 @@ final class AssistantCoordinator: ObservableObject {
       return
     }
 
+    // Work questions (his schedule, email, sites, controllers, meters, punch lists…) go to JB; "Ask Grok" stays here.
+    switch WorkRouter.decide(question, workRoutingEnabled: settings.routeWorkToJB) {
+    case .grok(let q):
+      if q != question { note("🔎 Routing: “Ask Grok” — staying with Grok"); question = q; lastQuestion = q }
+    case .jb(let explicit, let reason):
+      if explicit {
+        let msg = AssistantIntent.tellJBText(from: question) ?? ""
+        await sendToJBAndResume(msg.isEmpty ? question : msg)
+      } else {
+        await routeToJB(question, reason: reason)
+      }
+      return
+    case .unsure:
+      let isWork = await classifyWork(question)
+      if isWork {
+        await routeToJB(question, reason: "classifier said it needs your own data")
+        return
+      }
+      note("🔎 Routing: not a work question — Grok answers")
+    }
     if let msg = AssistantIntent.tellJBText(from: question) {
       await sendToJBAndResume(msg.isEmpty ? question : msg)
       return
@@ -346,30 +467,80 @@ final class AssistantCoordinator: ObservableObject {
       return
     }
 
-    // The mic is already stopped. Take the photo now (only when the question is about what the user sees,
-    // or "Always include a photo" is on), stop the camera, THEN call the AI.
+    // The mic is already stopped. Take a FRESH photo now (only when the question is about what the user sees,
+    // or "Always include a photo" is on), stop the camera, THEN call the AI. Nothing from an earlier request
+    // (or from the punch list) is ever reused.
+    var questionEnded = questionEndedAt ?? Date()
+    if Date().timeIntervalSince(questionEnded) > 120 { questionEnded = Date() }
+    lastImage = nil
+    lastImageCaption = "No photo sent"
+    let visual = PhotoCue.needsPhoto(question)
     var jpeg: Data?
-    if settings.includePhoto, settings.alwaysIncludePhoto || PhotoCue.needsPhoto(question) {
-      jpeg = await grabPhoto(reason: "question needs a photo")
+    var photoNote = ""
+    var verdict = FrameVerdict.noFrame
+    if settings.includePhoto, settings.alwaysIncludePhoto || visual {
+      let r = await grabPhoto(reason: "question needs a photo", notBefore: questionEnded)
+      jpeg = r.jpeg
+      verdict = r.verdict
+      photoNote = r.description
     } else if settings.includePhoto {
       note("🔎 Camera: skipped — the question doesn't look like it needs a photo")
     }
-    if let jpeg, let img = UIImage(data: jpeg) { lastImage = img }
+
+    // A "look at this" question with no usable fresh frame must NOT go to the AI: it would invent a scene.
+    if visual, settings.includePhoto, jpeg == nil {
+      let line = ImageGuard.noPictureLine(language: lastQuestionLanguage ?? detectLanguage(question))
+      note("🔎 Request NOT sent to \(settings.activeConfig.provider.shortName): visual question but no valid fresh frame (\(verdict.logText))")
+      lastAnswer = line
+      await speakAndResume(line)
+      return
+    }
+    if let jpeg, let img = UIImage(data: jpeg) {
+      lastImage = img
+      lastImageCaption = "Photo sent: \(photoNote)"
+    }
+    let hasImage = jpeg != nil
+    note("🔎 Request: image \(hasImage ? "attached (\(jpeg!.count / 1024) KB, " + photoNote + ")" : "NOT attached")")
 
     history.maxTurns = max(0, settings.rememberTurns * 2)
     let cfg = settings.activeConfig
+    var prompt = ImageGuard.adding(
+      to: TimeContext.addingTo(LanguagePrompt.withDirective(settings.systemPrompt)), hasImage: hasImage)
+    let searchBudget = SearchBudgetStore.load()
+    let dayKey = SearchBudget.dayKey()
+    var useSearch = settings.searchWeb && cfg.provider == .xai
+    if useSearch, !searchBudget.allowsSearch(on: dayKey) {
+      useSearch = false
+      note("🔎 Search paused for today — daily cap reached (\(SearchBudget.maxCallsPerDay) searches / \(SearchBudget.maxXPostsPerDay) X posts)")
+    }
+    if useSearch { prompt = SearchPrompt.adding(to: prompt) }
     do {
-      let answer = try await client.ask(
-        config: cfg,
-        systemPrompt: TimeContext.addingTo(LanguagePrompt.withDirective(settings.systemPrompt)),
-        history: history.recent(),
-        question: question,
-        imageJPEG: jpeg,
-        imageDetail: settings.imageDetail)
+      let answer: String
+      if useSearch {
+        let tools = SearchTools.tools(
+          timeZoneID: TimeZone.current.identifier,
+          countryCode: Locale.current.region?.identifier)
+        let result = try await client.askWithSearch(
+          config: cfg, systemPrompt: prompt, history: history.recent(), question: question,
+          imageJPEG: jpeg, imageDetail: settings.imageDetail, tools: tools)
+        answer = result.text
+        if let why = result.fellBackBecause {
+          note("🔎 Search request refused (\(why)) — answered without search tools")
+        } else if result.usage.usedSearch {
+          note("🔎 Searched: \(result.usage.summary)")
+          SearchBudgetStore.save(searchBudget.recording(result.usage, on: dayKey))
+        } else {
+          note("🔎 Search: none needed")
+        }
+      } else {
+        answer = try await client.ask(
+          config: cfg, systemPrompt: prompt, history: history.recent(), question: question,
+          imageJPEG: jpeg, imageDetail: settings.imageDetail)
+      }
       guard !Task.isCancelled else { return }
       lastAnswer = answer
       note("\(cfg.provider.shortName): \(answer)")
-      if history.maxTurns > 0 { history.add(question: question, answer: answer) }
+      if history.maxTurns > 0 { history.add(question: question, answer: answer, hadPhoto: hasImage) }
       keyNotice = nil
       rejectedKeyFingerprint = nil
       await speakAndResume(answer)
@@ -401,19 +572,32 @@ final class AssistantCoordinator: ObservableObject {
     return true
   }
 
-  /// Starts the glasses camera, waits up to ~3 s in total for the first frame, stops it. Only ever runs with the
-  /// microphone / speech recognition stopped (they starve each other on the Bluetooth link).
-  private func grabPhoto(reason: String) async -> Data? {
-    if listener.phase != .stopped { listener.stop() }
+  /// Starts the glasses camera, waits up to ~3 s in total for the first frame, stops it, and validates the frame
+  /// (real JPEG, not blank, captured after `notBefore`). Only ever runs with the microphone / speech recognition
+  /// stopped (they starve each other on the Bluetooth link). Returns jpeg = nil unless the frame is valid.
+  private func grabPhoto(reason: String, notBefore: Date) async -> (jpeg: Data?, verdict: FrameVerdict, description: String) {
+    if listener.phase != .stopped { listener.stop(reason: "taking a photo (mic and camera can't run together)") }
     guard glasses.isRegistered else {
       note("🔎 Camera: skipped — glasses aren't connected via Meta AI")
-      return nil
+      return (nil, .noFrame, "")
     }
     let t0 = Date()
-    note("🔎 Camera: grabbing a photo (\(reason)), mic paused")
-    let jpeg = await glasses.capturePhoto(totalTimeout: 3.0)
-    note("🔎 Camera: done in \(String(format: "%.1f", Date().timeIntervalSince(t0))) s — \(jpeg == nil ? "continuing without a photo" : "photo attached")")
-    return jpeg
+    note("🔎 Camera: grabbing a fresh photo (\(reason)), mic paused")
+    let frame = await glasses.capturePhoto(totalTimeout: 3.0)
+    let now = Date()
+    let stats = frame.flatMap { FramePixels.stats(of: $0.jpeg) }
+    let verdict = FrameCheck.evaluate(frame: frame, questionEndedAt: notBefore, now: now, stats: stats)
+    let took = String(format: "%.1f", now.timeIntervalSince(t0))
+    guard let frame else {
+      note("🔎 Camera: done in \(took) s — \(verdict.logText)")
+      return (nil, verdict, "")
+    }
+    let f = DateFormatter(); f.dateFormat = "h:mm:ss.SSS a"
+    let afterQuestion = frame.capturedAt.timeIntervalSince(notBefore)
+    var desc = FrameCheck.describe(frame, now: now)
+    if let stats { desc += String(format: ", brightness %.0f σ %.0f", stats.mean, stats.stdDev) }
+    note("🔎 Frame: captured \(f.string(from: frame.capturedAt)) (\(String(format: "%+.1f", afterQuestion)) s vs question end), \(desc) — \(verdict.isOK ? "accepted" : "REJECTED: " + verdict.logText)")
+    return (verdict.isOK ? frame.jpeg : nil, verdict, desc)
   }
 
   private func shortSpokenError(_ error: Error) -> String {
@@ -474,6 +658,8 @@ final class AssistantCoordinator: ObservableObject {
     lists.insert(list, at: 0)
     punchListActive = true
     punchStartedAt = now
+    lastLiveSync = Date()
+    liveSyncWarnedUnconfigured = false
     startPunchTimer()
     note("Punch list started: \(list.title)")
 
@@ -544,10 +730,14 @@ final class AssistantCoordinator: ObservableObject {
     // Description first (already spoken, mic paused), THEN the photo.
     var jpeg: Data?
     if settings.includePhoto {
-      jpeg = await grabPhoto(reason: "punch-list item")
-      if jpeg == nil { note("No camera frame arrived - saving the item without a photo.") }
+      let r = await grabPhoto(reason: "punch-list item", notBefore: Date().addingTimeInterval(-1))
+      jpeg = r.jpeg
+      if jpeg == nil { note("No usable camera frame - saving the item without a photo.") }
     }
-    if let jpeg, let img = UIImage(data: jpeg) { lastImage = img }
+    if let jpeg, let img = UIImage(data: jpeg) {
+      lastImage = img
+      lastImageCaption = "Punch-list photo"
+    }
 
     guard var list = currentList else {
       await speakAndResumePunch("I lost the punch list. Please start it again.")
@@ -702,7 +892,7 @@ final class AssistantCoordinator: ObservableObject {
     }
     reloadLists()
     discardCapture()
-    listener.stop()
+    listener.stop(reason: "punch list ended")
     speaker.stop()
     note(spoken)
     await speak(spoken)
@@ -742,6 +932,7 @@ final class AssistantCoordinator: ObservableObject {
         guard let self, self.punchListActive else { return }
         // Publish elapsed by nudging a published date (views also use TimelineView).
         self.objectWillChange.send()
+        self.liveSyncIfDue(force: false, reason: "every \(Int(LiveSyncPolicy.interval)) s")
         if self.shouldAutoStop(), self.state == .listening {
           await self.finishPunchList(spoken: self.punchStopSummary(auto: true), resumeWakeWord: self.resumeWakeWordAfterPunch)
           return
@@ -773,7 +964,7 @@ final class AssistantCoordinator: ObservableObject {
     punchTimerTask?.cancel()
     punchTimerTask = nil
     speaker.stop()
-    listener.stop()
+    listener.stop(reason: "stopped / failed (teardown)")
     glasses.stopCamera()
     captureStarted = false
     AudioRoute.deactivate()
@@ -845,8 +1036,9 @@ final class AssistantCoordinator: ObservableObject {
       punchStartedAt = nil
     }
     discardCapture()
-    listener.stop()
+    listener.stop(reason: "punch list closed")
     speaker.stop()
+    await liveSyncTask?.value            // let an in-flight live batch finish before the final upload
     guard var list = currentList else {
       await speakAndResume("I lost the punch list.")
       return
@@ -873,9 +1065,14 @@ final class AssistantCoordinator: ObservableObject {
   private func uploadListAndNotify(_ list: PunchList, speakResult: Bool = true) async {
     var list = list
     do {
-      let path = try await jb.uploadPunchList(list) { id, name in
+      let result = try await jb.uploadPunchList(list) { id, name in
         self.store.photoData(listID: id, fileName: name)
       }
+      let path = result.path
+      var sync = list.liveSync ?? LiveSyncState()
+      sync.folder = String(path.dropFirst("punchlists/".count))
+      for (id, name) in result.uploadedPhotos { sync.photos[id.uuidString] = name }
+      list.liveSync = sync
       list.uploadStatus = .uploaded
       list.remotePath = path
       list.uploadError = nil
@@ -904,6 +1101,171 @@ final class AssistantCoordinator: ObservableObject {
     }
   }
 
+  // MARK: - Auto-routing to JB
+
+  /// Tiny, cheap yes/no Grok call, only when the keyword rules are unsure. Any failure = "not a work question".
+  private func classifyWork(_ question: String) async -> Bool {
+    var cfg = settings.activeConfig
+    guard cfg.apiKey?.isEmpty == false else { return false }
+    cfg.reasoningEffort = cfg.provider == .xai ? "low" : ""
+    do {
+      let raw = try await client.ask(
+        config: cfg, systemPrompt: WorkRouter.classifierPrompt, history: [], question: question,
+        imageJPEG: nil, imageDetail: "low", timeout: 6)
+      let verdict = WorkRouter.parseClassifier(raw)
+      note("🔎 Routing: rules unsure — classifier says \(verdict.map { $0 ? "work (JB)" : "not work" } ?? "unreadable")")
+      return verdict ?? false
+    } catch {
+      note("🔎 Routing: classifier unavailable (\(error.localizedDescription)) — Grok answers")
+      return false
+    }
+  }
+
+  /// Says "Asking JB" right away while the webhook call goes out, then listens again.
+  private func routeToJB(_ question: String, reason: String) async {
+    let language = lastQuestionLanguage ?? detectLanguage(question)
+    let ack = WorkRouter.askingJBLine(language: language)
+    note("🔎 Routed to JB (\(reason)): \(question)")
+    lastAnswer = ack
+    let send = Task { try await self.jb.sendCommand(text: question, routed: "auto") }
+    await speak(ack)
+    do {
+      _ = try await send.value
+      note("Sent to JB: \(question)")
+      await speakAndResume("")
+    } catch {
+      note("Couldn't send to JB: \(error.localizedDescription)")
+      lastAnswer = error.localizedDescription
+      await speakAndResume("I couldn't reach JB. \(error.localizedDescription)")
+    }
+  }
+
+  // MARK: - JB replies (tone, then speech; never interrupts an active question)
+
+  private var queuedReplies: [JBInboxItem] = []
+  private var replyDrainRunning = false
+
+  private func jbRepliesArrived(_ items: [JBInboxItem]) {
+    queuedReplies.append(contentsOf: items)
+    note("🔎 JB replied (\(items.count)) — will read it when you're not mid-question")
+    drainReplyQueueSoon()
+  }
+
+  /// Safe moment = wake listening with nothing being said, or the assistant fully idle.
+  private var canSpeakReplyNow: Bool {
+    if audioInterrupted { return false }
+    switch state {
+    case .off: return true
+    case .listening: return listener.phase == .listening && listener.partialUtterance.isEmpty
+    default: return false
+    }
+  }
+
+  private func drainReplyQueueSoon() {
+    guard !queuedReplies.isEmpty, !replyDrainRunning else { return }
+    Task { @MainActor in
+      // Brief pause so a reply that lands right as a question starts doesn't cut in.
+      try? await Task.sleep(nanoseconds: 700_000_000)
+      await self.drainReplyQueue()
+    }
+  }
+
+  private func drainReplyQueue() async {
+    guard !replyDrainRunning, !queuedReplies.isEmpty, canSpeakReplyNow else { return }
+    replyDrainRunning = true
+    defer { replyDrainRunning = false }
+    let wasListening = state == .listening
+    let mode: WakeWordListener.ListenMode = punchListActive ? .utterance : .wakeWord
+    if wasListening { listener.stop(reason: "reading a JB reply aloud (listens again afterwards)") }
+    beginKeepAlive("reading a JB reply")
+    while !queuedReplies.isEmpty, !audioInterrupted {
+      let item = queuedReplies.removeFirst()
+      note("JB reply: \(item.text)")
+      lastAnswer = "JB: \(item.text)"
+      do { try AudioRoute.configure(allowPhoneFallback: settings.allowPhoneMic) } catch { note(error.localizedDescription) }
+      state = .speaking
+      Earcon.playReply()
+      try? await Task.sleep(nanoseconds: 650_000_000)
+      await speak(item.text)
+    }
+    guard !audioInterrupted else { return }
+    if wasListening || (wantListening && resumeListening) {
+      await startListening(mode: mode)
+    } else {
+      AudioRoute.deactivate()
+      state = .off
+    }
+  }
+
+  // MARK: - Live punch-list sync
+
+  /// While a punch list is active, push new/changed items (and only NEW photos) to JB every ~90 s and when the app
+  /// leaves the foreground. Nothing changed = nothing sent. Failures are logged and retried next cycle (no alerts).
+  private func liveSyncIfDue(force: Bool, reason: String) {
+    guard punchListActive, liveSyncTask == nil, let list = currentList else { return }
+    guard force || LiveSyncPolicy.isDue(now: Date(), lastRun: lastLiveSync) else { return }
+    lastLiveSync = Date()
+    let plan = LiveBatchPlanner.plan(for: list)
+    guard !plan.isEmpty else { return }
+    let cfg = JBLinkStore.load()
+    guard cfg.githubReady, cfg.webhookReady else {
+      if !liveSyncWarnedUnconfigured {
+        liveSyncWarnedUnconfigured = true
+        note("🔎 Live sync: JB link isn't set up, so items stay on the phone until the final send")
+      }
+      return
+    }
+    liveSyncTask = Task { [weak self] in
+      await self?.runLiveBatch(list, plan: plan, reason: reason)
+      self?.liveSyncTask = nil
+    }
+  }
+
+  private func runLiveBatch(_ snapshot: PunchList, plan: LiveBatchPlan, reason: String) async {
+    var list = snapshot
+    var state = list.liveSync ?? LiveSyncState()
+    let leaf = state.folder ?? list.uploadFolderName(now: Date())
+    if state.folder == nil {
+      state.folder = leaf
+      list.liveSync = state
+      mergeLiveSync(state, into: snapshot.id)       // pin the folder before the first upload
+    }
+    var bg = UIBackgroundTaskIdentifier.invalid
+    bg = UIApplication.shared.beginBackgroundTask(withName: "punch-live-sync") { [weak self] in
+      self?.note("🔎 Live sync: background time ran out mid-batch; retrying next cycle")
+    }
+    defer { if bg != .invalid { UIApplication.shared.endBackgroundTask(bg) } }
+
+    var pushedPhotos: [LiveBatchPlan.PhotoUpload] = []
+    do {
+      let path = try await jb.uploadLiveBatch(
+        list, folderLeaf: leaf, plan: plan,
+        photos: { id, name in self.store.photoData(listID: id, fileName: name) },
+        onPhotoUploaded: { pushedPhotos.append($0) })
+      state = LiveBatchPlanner.markingPhotos(pushedPhotos, in: state)
+      if plan.needsWebhook {
+        try await jb.sendPunchListItemsNotice(path: path, plan: plan, itemCount: snapshot.items.count, site: snapshot.site)
+      }
+      state = LiveBatchPlanner.markingSynced(snapshot, in: state)
+      mergeLiveSync(state, into: snapshot.id)
+      let n = plan.notifyItemIDs.count
+      let photos = plan.photoUploads.count
+      note("🔎 Live sync (\(reason)): \(n == 0 ? "list updated" : "\(n) item\(n == 1 ? "" : "s") sent to JB")\(photos > 0 ? ", \(photos) new photo\(photos == 1 ? "" : "s")" : "") — \(path)")
+    } catch {
+      state = LiveBatchPlanner.markingPhotos(pushedPhotos, in: state)
+      mergeLiveSync(state, into: snapshot.id)
+      note("🔎 Live sync failed (\(error.localizedDescription)) — will retry in \(Int(LiveSyncPolicy.interval)) s")
+    }
+  }
+
+  /// Writes the live-sync state into the CURRENT copy of the list (items may have been added during the upload).
+  private func mergeLiveSync(_ state: LiveSyncState, into listID: UUID) {
+    guard var cur = (currentList?.id == listID ? currentList : lists.first { $0.id == listID }) else { return }
+    cur.liveSync = state
+    try? store.save(cur)
+    if currentList?.id == listID { currentList = cur }
+  }
+
   private func retryPendingUploads(speakResult: Bool) async {
     reloadLists()
     let due = lists.filter { $0.needsUpload }
@@ -912,14 +1274,10 @@ final class AssistantCoordinator: ObservableObject {
     }
   }
 
+  /// Polling delivers replies through `jb.onReplies` (queued and spoken at a safe moment).
   private func speakNewJBReplies() async {
-    let delivered = await jb.pollOnce()
-    for item in delivered {
-      if audioInterrupted { break }
-      note("JB reply: \(item.text)")
-      lastAnswer = item.text
-      await speak(item.text)
-    }
+    _ = await jb.pollOnce()
+    await drainReplyQueue()
   }
 
   // MARK: - Phone call / audio interruptions
@@ -944,7 +1302,7 @@ final class AssistantCoordinator: ObservableObject {
     speaker.stop()
     let partial = listener.partialUtterance
     let midCapture = state == .heardWake || (punchListActive && !partial.isEmpty && listener.phase == .awake)
-    listener.stop()
+    listener.stop(reason: "phone call or other audio interruption")
     if punchListActive {
       if var list = currentList {
         try? store.save(list)
@@ -967,7 +1325,10 @@ final class AssistantCoordinator: ObservableObject {
   private func saveInProgressPunchItem(_ partial: String) async {
     var jpeg: Data?
     if captureStarted || glasses.streamState != .stopped {
-      jpeg = await glasses.endCapture()
+      let frame = await glasses.endCapture()
+      if FrameCheck.evaluate(frame: frame, questionEndedAt: .distantPast, stats: frame.flatMap { FramePixels.stats(of: $0.jpeg) }).isOK {
+        jpeg = frame?.jpeg
+      }
     }
     captureStarted = false
     let text = partial.trimmingCharacters(in: .whitespacesAndNewlines)

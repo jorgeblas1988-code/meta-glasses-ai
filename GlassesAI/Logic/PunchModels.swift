@@ -84,6 +84,8 @@ public struct PunchList: Codable, Equatable, Identifiable, Sendable {
   public var uploadStatus: PunchUploadStatus
   public var remotePath: String?
   public var uploadError: String?
+  /// What was already pushed to JB while the list was being recorded (nil for lists that never synced live).
+  public var liveSync: LiveSyncState?
 
   public init(
     id: UUID = UUID(),
@@ -111,7 +113,7 @@ public struct PunchList: Codable, Equatable, Identifiable, Sendable {
 
   enum CodingKeys: String, CodingKey {
     case id, title, startedAt, endedAt, currentController, items
-    case site, uploadStatus, remotePath, uploadError
+    case site, uploadStatus, remotePath, uploadError, liveSync
   }
 
   public init(from decoder: Decoder) throws {
@@ -126,6 +128,7 @@ public struct PunchList: Codable, Equatable, Identifiable, Sendable {
     uploadStatus = try c.decodeIfPresent(PunchUploadStatus.self, forKey: .uploadStatus) ?? .local
     remotePath = try c.decodeIfPresent(String.self, forKey: .remotePath)
     uploadError = try c.decodeIfPresent(String.self, forKey: .uploadError)
+    liveSync = try c.decodeIfPresent(LiveSyncState.self, forKey: .liveSync)
   }
 
   public func encode(to encoder: Encoder) throws {
@@ -140,6 +143,7 @@ public struct PunchList: Codable, Equatable, Identifiable, Sendable {
     try c.encode(uploadStatus, forKey: .uploadStatus)
     try c.encodeIfPresent(remotePath, forKey: .remotePath)
     try c.encodeIfPresent(uploadError, forKey: .uploadError)
+    try c.encodeIfPresent(liveSync, forKey: .liveSync)
   }
 
   public var nextNumber: Int { (items.map(\.number).max() ?? 0) + 1 }
@@ -156,6 +160,8 @@ public struct PunchList: Codable, Equatable, Identifiable, Sendable {
 
   /// Folder leaf under punchlists/, e.g. "2026-12-04_111500_costco-murrieta".
   public func uploadFolderName(now: Date = Date(), timeZone: TimeZone = .current) -> String {
+    // Live batches pin the folder on their first push; every later upload (including the final one) reuses it.
+    if let pinned = liveSync?.folder, !pinned.isEmpty { return pinned }
     let f = DateFormatter()
     f.timeZone = timeZone
     f.locale = Locale(identifier: "en_US_POSIX")

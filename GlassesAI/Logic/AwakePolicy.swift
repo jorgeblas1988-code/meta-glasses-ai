@@ -11,12 +11,22 @@ public enum AwakePolicy {
   /// Longest a question can run.
   public static let maxQuestionAge: TimeInterval = 25
   /// How many times the recognizers are restarted in the awake state before giving up.
-  public static let maxAwakeRestarts = 4
+  /// Generous: the clock (`startWindow`) decides when to give up, not the restart count. On-device tasks often
+  /// end after 1-3 s of silence, so a person who pauses after "Hey JB" burns through several tasks.
+  public static let maxAwakeRestarts = 30
+  /// Seconds the user has to START speaking after the wake phrase.
+  public static let startWindow: TimeInterval = 8
+  /// The end-of-question silence is kept inside this range whatever the slider says.
+  public static let silenceRange: ClosedRange<TimeInterval> = 1.5...3.0
 
-  /// How long to wait for any words after the wake phrase before cancelling: at least the old 7 s,
+  public static func effectiveSilence(_ requested: TimeInterval) -> TimeInterval {
+    min(max(requested, silenceRange.lowerBound), silenceRange.upperBound)
+  }
+
+  /// How long to wait for any words after the wake phrase before cancelling: at least `startWindow` (8 s),
   /// and never less than grace + silence timeout + 1 s.
   public static func emptyCancelAfter(silenceTimeout: TimeInterval) -> TimeInterval {
-    max(7, grace + silenceTimeout + 1)
+    max(startWindow, grace + effectiveSilence(silenceTimeout) + 1)
   }
 
   public enum Tick: Equatable, Sendable {
@@ -35,7 +45,7 @@ public enum AwakePolicy {
       return age >= limit ? .cancel(String(format: "no words after the wake phrase for %.0f s", age)) : .wait
     }
     if age < grace { return .wait }
-    if quiet >= silenceTimeout { return .finish(String(format: "%.1f s of silence", quiet)) }
+    if quiet >= effectiveSilence(silenceTimeout) { return .finish(String(format: "%.1f s of silence", quiet)) }
     if age >= maxQuestionAge { return .finish("question reached \(Int(maxQuestionAge)) s") }
     if nearTaskLimit && quiet >= 0.4 { return .finish("recognizer near its 1-minute limit") }
     return .wait

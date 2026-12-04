@@ -20,10 +20,6 @@ struct ContentView: View {
           glassesCard
           punchListCard
           assistantCard
-          if let img = assistant.lastImage {
-            Image(uiImage: img).resizable().scaledToFit().frame(maxHeight: 220)
-              .clipShape(RoundedRectangle(cornerRadius: 12))
-          }
           conversationCard
           jbInboxCard
           testCard
@@ -123,6 +119,15 @@ struct ContentView: View {
       } else {
         Text("You: \(assistant.lastQuestion)").font(.subheadline)
         Text("\(provider.shortName): \(assistant.lastAnswer)").font(.subheadline.bold())
+        if let img = assistant.lastImage {
+          HStack(alignment: .top, spacing: 10) {
+            Image(uiImage: img).resizable().scaledToFit().frame(width: 72, height: 96)
+              .clipShape(RoundedRectangle(cornerRadius: 8))
+            Text(assistant.lastImageCaption).font(.caption).foregroundStyle(.secondary)
+          }
+        } else if !assistant.lastImageCaption.isEmpty {
+          Text(assistant.lastImageCaption).font(.caption).foregroundStyle(.secondary)
+        }
         Button("Forget conversation") { assistant.clearConversation() }.font(.footnote)
       }
     }
@@ -262,6 +267,18 @@ struct ContentView: View {
       if assistant.jb.pendingCount > 0 {
         Text("Waiting for \(assistant.jb.pendingCount) reply\(assistant.jb.pendingCount == 1 ? "" : "s") from JB.")
           .font(.footnote).foregroundStyle(.secondary)
+        ForEach(assistant.jb.pending.filter { !$0.isExpired }) { req in
+          HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "hourglass").foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(req.text).lineLimit(2)
+              Text("Asked \(req.sentAt.formatted(date: .omitted, time: .shortened)) • still waiting")
+                .font(.caption2).foregroundStyle(.secondary)
+            }
+          }
+          .font(.footnote)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
       }
       if assistant.jb.inbox.isEmpty && assistant.jb.pendingCount == 0 {
         Text("Replies from JB will show up here.").font(.footnote).foregroundStyle(.secondary)

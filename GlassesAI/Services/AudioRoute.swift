@@ -22,7 +22,9 @@ enum AudioRoute {
   @discardableResult
   static func configure(allowPhoneFallback: Bool) throws -> Snapshot {
     let session = AVAudioSession.sharedInstance()
-    var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP]
+    // mixWithOthers keeps the session from being killed when another app plays audio; allowBluetoothA2DP lets
+    // replies use the better Bluetooth profile whenever iOS offers it. The HFP input is still preferred below.
+    var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP, .mixWithOthers]
     if allowPhoneFallback { options.insert(.defaultToSpeaker) }
     try session.setCategory(.playAndRecord, mode: .default, options: options)
     try session.setActive(true)

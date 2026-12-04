@@ -205,7 +205,9 @@ final class WakeWordListener: ObservableObject {
       .joined(separator: ", ")
   }
 
-  func stop() {
+  /// `reason` goes to the activity log (every stop has one).
+  func stop(reason: String = "stopped by the app") {
+    if phase != .stopped { diag("Listening stopped — \(reason) (was \(phase == .awake ? "awake" : phase == .handoff ? "handing off" : "listening"))") }
     monitor?.cancel(); monitor = nil
     generation += 1
     cancelTasks()
@@ -564,6 +566,7 @@ final class WakeWordListener: ObservableObject {
     case .listening:
       // Roll the recogniser over every ~50 s, but only while nobody is mid-sentence.
       if now.timeIntervalSince(taskStartedAt) > 50, now.timeIntervalSince(lastChange) > 1.5 {
+        diag("Recognizer rollover after \(Int(now.timeIntervalSince(taskStartedAt))) s (Apple's ~1 minute limit) — restarting, still listening")
         restartTaskIfNeeded()
       }
     case .awake:
@@ -624,19 +627,34 @@ final class WakeWordListener: ObservableObject {
   private func handleInterruption(_ type: AVAudioSession.InterruptionType) {
     switch type {
     case .began:
+      diag("Audio interruption began (phone call, Siri, alarm or another app took the audio) — pausing; the app resumes when it ends")
       cancelTasks()
       if engine.isRunning { engine.pause() }
     case .ended:
       // The assistant coordinator resumes listening after it has saved any in-progress
       // punch-list item and spoken the "Back on" cue. Do not auto-restart here.
-      break
+      diag("Audio interruption ended")
     @unknown default: break
     }
   }
 
+  private static func describe(_ reason: AVAudioSession.RouteChangeReason) -> String {
+    switch reason {
+    case .newDeviceAvailable: return "new device"
+    case .oldDeviceUnavailable: return "device removed"
+    case .categoryChange: return "category change"
+    case .override: return "override"
+    case .wakeFromSleep: return "wake from sleep"
+    case .noSuitableRouteForCategory: return "no suitable route"
+    case .routeConfigurationChange: return "configuration change"
+    default: return "other (\(reason.rawValue))"
+    }
+  }
+
   private func handleRouteChange(_ reason: AVAudioSession.RouteChangeReason) {
-    guard phase == .listening || phase == .awake else { return }
     let snap = AudioRoute.snapshot()
+    diag("Audio route change: \(Self.describe(reason)) — \(snap.summary)")
+    guard phase == .listening || phase == .awake else { return }
     switch reason {
     case .newDeviceAvailable, .oldDeviceUnavailable:
       diag("Audio route changed (\(reason == .newDeviceAvailable ? "new device" : "device removed")) while \(phase == .awake ? "awake" : "listening"): \(snap.summary)")

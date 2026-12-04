@@ -8,11 +8,13 @@ enum Keys {
   static let requireWakePhrase = "requireWakePhrase"
   static let jbWebhookURL = "jbWebhookURL"
   static let sendNonTrivialToJB = "sendNonTrivialToJB"
+  static let routeWorkToJB = "routeWorkToJB"
   static let systemPrompt = "systemPrompt"
   static let localeID = "localeID"
   static let silenceTimeout = "silenceTimeout"
   static let includePhoto = "includePhoto"
   static let alwaysIncludePhoto = "alwaysIncludePhoto"
+  static let searchWeb = "searchWeb"
   static let imageDetail = "imageDetail"
   static let requireOnDevice = "requireOnDevice"
   static let allowPhoneMic = "allowPhoneMic"
@@ -33,6 +35,7 @@ enum Defaults {
   static let requireWakePhrase = true
   static let jbWebhookURL = ""
   static let sendNonTrivialToJB = false
+  static let routeWorkToJB = true          // v1.1.6: questions about Jorge's own work/data go to JB automatically
   static let systemPrompt = """
     You are a voice assistant living in the user's smart glasses. If an image is attached, it is \
     what the user is looking at right now through the glasses camera. Answer out loud in one to \
@@ -45,6 +48,7 @@ enum Defaults {
   static let includePhoto = true
   static let alwaysIncludePhoto = false   // false: only take a photo when the question is about what the user sees
   static let imageDetail = "auto"
+  static let searchWeb = true             // v1.1.6: Grok may search the web / X when a question needs live info
   static let requireOnDevice = true
   static let allowPhoneMic = false
   static let keepScreenAwake = true
@@ -60,9 +64,9 @@ enum Defaults {
   static func registerAll() {
     var d: [String: Any] = [
       Keys.provider: provider, Keys.wakePhrase: wakePhrase, Keys.requireWakePhrase: requireWakePhrase,
-      Keys.jbWebhookURL: jbWebhookURL, Keys.sendNonTrivialToJB: sendNonTrivialToJB,
+      Keys.jbWebhookURL: jbWebhookURL, Keys.sendNonTrivialToJB: sendNonTrivialToJB, Keys.routeWorkToJB: routeWorkToJB,
       Keys.systemPrompt: systemPrompt,
-      Keys.localeID: localeID, Keys.silenceTimeout: silenceTimeout, Keys.includePhoto: includePhoto, Keys.alwaysIncludePhoto: alwaysIncludePhoto,
+      Keys.localeID: localeID, Keys.silenceTimeout: silenceTimeout, Keys.includePhoto: includePhoto, Keys.alwaysIncludePhoto: alwaysIncludePhoto, Keys.searchWeb: searchWeb,
       Keys.imageDetail: imageDetail, Keys.requireOnDevice: requireOnDevice, Keys.allowPhoneMic: allowPhoneMic,
       Keys.keepScreenAwake: keepScreenAwake, Keys.playEarcon: playEarcon, Keys.speechRate: speechRate,
       Keys.voiceID: voiceID, Keys.voiceEngine: voiceEngine, Keys.grokVoiceID: grokVoiceID,
@@ -103,11 +107,13 @@ struct AppSettings {
   var requireWakePhrase: Bool
   var jbWebhookURL: String
   var sendNonTrivialToJB: Bool
+  var routeWorkToJB: Bool
   var systemPrompt: String
   var localeID: String
   var silenceTimeout: Double
   var includePhoto: Bool
   var alwaysIncludePhoto: Bool
+  var searchWeb: Bool
   var imageDetail: String
   var requireOnDevice: Bool
   var allowPhoneMic: Bool
@@ -128,11 +134,13 @@ struct AppSettings {
       requireWakePhrase: d.object(forKey: Keys.requireWakePhrase) == nil ? Defaults.requireWakePhrase : d.bool(forKey: Keys.requireWakePhrase),
       jbWebhookURL: d.string(forKey: Keys.jbWebhookURL) ?? "",
       sendNonTrivialToJB: d.bool(forKey: Keys.sendNonTrivialToJB),
+      routeWorkToJB: d.object(forKey: Keys.routeWorkToJB) == nil ? Defaults.routeWorkToJB : d.bool(forKey: Keys.routeWorkToJB),
       systemPrompt: d.string(forKey: Keys.systemPrompt) ?? Defaults.systemPrompt,
       localeID: d.string(forKey: Keys.localeID) ?? Defaults.localeID,
       silenceTimeout: d.double(forKey: Keys.silenceTimeout),
       includePhoto: d.bool(forKey: Keys.includePhoto),
       alwaysIncludePhoto: d.bool(forKey: Keys.alwaysIncludePhoto),
+      searchWeb: d.object(forKey: Keys.searchWeb) == nil ? Defaults.searchWeb : d.bool(forKey: Keys.searchWeb),
       imageDetail: d.string(forKey: Keys.imageDetail) ?? Defaults.imageDetail,
       requireOnDevice: d.bool(forKey: Keys.requireOnDevice),
       allowPhoneMic: d.bool(forKey: Keys.allowPhoneMic),
@@ -169,4 +177,16 @@ struct AppSettings {
   }
 
   var activeConfig: ProviderConfig { config(for: provider) }
+}
+
+/// Today's search usage (calls / X posts), kept locally so the daily cap survives relaunches.
+enum SearchBudgetStore {
+  private static let key = "searchBudgetToday"
+  static func load(_ d: UserDefaults = .standard) -> SearchBudget {
+    if let data = d.data(forKey: key), let b = try? JSONDecoder().decode(SearchBudget.self, from: data) { return b }
+    return SearchBudget(day: SearchBudget.dayKey())
+  }
+  static func save(_ b: SearchBudget, _ d: UserDefaults = .standard) {
+    if let data = try? JSONEncoder().encode(b) { d.set(data, forKey: key) }
+  }
 }

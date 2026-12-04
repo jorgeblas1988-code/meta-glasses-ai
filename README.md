@@ -157,6 +157,31 @@ Apple's speech recognizer dies after about a minute; the app restarts it automat
   Settings → “Always include a photo” is on: start stream → first frame (≤ 4 s) → stop stream → AI → listen again.
   Stream errors (“Critical error, the stream should end”) are logged (🔎) and never shown as a modal alert.
   A rejected API key shows “xAI key rejected - paste a new key in Settings” and is spoken once.
+- **v1.1.6**
+  - **Web + X search**: with Settings → “Search the web when needed” on (default), Grok questions go to
+    `POST /v1/responses` with the server-side tools `web_search` and `x_search`; the model decides whether to search.
+    Cost caps: `max_turns: 3` per question, X search limited to the last 30 days, `store:false`, and a local daily cap
+    of 50 searches / 200 X posts (≈ $1.25 worst case) after which tools are not sent until tomorrow. The answer text is
+    read from the `output` message items, inline citations are disabled (`no_inline_citations`) and any leftover URLs are
+    stripped before TTS. A 🔎 line shows how many web / X searches ran. If the tools request is refused (400/404/410/415/422,
+    e.g. image + tools), the same question is retried on chat-completions without tools.
+  - **Live punch lists**: every ~90 s (and when the app leaves the foreground) new or changed items — plus only NEW
+    photos — are pushed to the same GitHub folder and announced with `{type:"punchlist_items", requestId, path, itemIds,
+    site, itemCount}`. No change = no batch; failures are logged and retried next cycle. The final “done” still sends
+    `type:"punchlist"` (re-uploads `list.json`, skips photos already pushed). `list.json` items now carry an `id`.
+  - **Photo safety**: a frame is sent only if it was captured after the question ended (FrameStore wiped before/after
+    every capture), is a real non-blank JPEG, and is < 8 s old. A visual question with no valid frame is NOT sent to the AI;
+    the app says “I couldn't get a picture from the glasses, try again.” (Spanish too). With no image the system prompt
+    forbids describing a scene, history never replays photo descriptions, and Last exchange shows the exact photo sent.
+  - **Wake listening that survives**: 8 s to start speaking after “Hey JB”, 1.5–3 s silence ends the question, a clear
+    two-note chime on wake, restarts aren't capped by count, the mic restart retries for ~1 min instead of failing, the
+    audio session adds `allowBluetoothA2DP` + `mixWithOthers`, a background-task keeps the app alive while answering, and
+    every stop/cancel logs its reason (🔎).
+  - **Auto-routing to JB**: work questions (schedule, email, sites, controllers, stations, meters, water use, work orders,
+    punch lists, Nissho, reminders…) are POSTed as `type:"command"` with `routed:"auto"`; the app says “Asking JB” /
+    “Le pregunto a JB”. Keyword rules (EN + ES) first, a tiny low-effort Grok yes/no call only when unsure. “Tell/Ask JB”
+    always routes, “Ask Grok” never does. Replies are polled every 5 s for 5 min (then 10 s), play a distinct tone and are
+    read aloud when safe (never mid-question). Settings → JB → “Send work questions to JB” (default on).
 - **Interruptions**: a phone call or Siri pauses listening, stops TTS, and keeps the punch list; in-progress notes are
   saved immediately. When the call ends, the app resumes and says “Back on, controller X”.
 - **Send to JB**: optional webhook + private GitHub inbox (`jorgeblas1988-code/glasses-ai-inbox` by default). Config
@@ -185,7 +210,7 @@ Verified (against Meta's official sources):
   `external-accessory` + `com.meta.ar.wearable` for the Classic path, Hotspot/wifi-info entitlements for the Wi-Fi path).
 - Pure logic (wake word matching, request/response JSON, text cleanup, history, punch-list commands, controller/station
   extraction, current-controller context, CSV/JSON/zip export, add/undo persistence, TTS chunking,
-  Hey JB matching, Send-to-JB config/intents/replies, site/done commands) has **98** passing unit tests (`swift test`).
+  Hey JB matching, Send-to-JB config/intents/replies, site/done commands) has **147** passing unit tests (`swift test`).
 - All Swift files parse (`swiftc -parse`) with Swift 6.1.
 
 **NOT verified (no Mac/iPhone/glasses here, Apple frameworks can't be compiled on Linux):**

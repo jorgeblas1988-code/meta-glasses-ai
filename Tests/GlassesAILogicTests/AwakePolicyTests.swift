@@ -9,13 +9,13 @@ final class AwakePolicyTests: XCTestCase {
     // Wake-only (empty) never cancels early.
     XCTAssertEqual(AwakePolicy.tick(age: 0.2, quiet: 0.2, questionEmpty: true, silenceTimeout: 1.8, nearTaskLimit: false), .wait)
     XCTAssertEqual(AwakePolicy.tick(age: 3.0, quiet: 3.0, questionEmpty: true, silenceTimeout: 1.8, nearTaskLimit: false), .wait)
-    XCTAssertEqual(AwakePolicy.tick(age: 6.9, quiet: 6.9, questionEmpty: true, silenceTimeout: 1.8, nearTaskLimit: false), .wait)
+    XCTAssertEqual(AwakePolicy.tick(age: 7.9, quiet: 7.9, questionEmpty: true, silenceTimeout: 1.8, nearTaskLimit: false), .wait)
   }
   func testEmptyCancelWaitsGracePlusSilencePlusOne() {
-    XCTAssertEqual(AwakePolicy.emptyCancelAfter(silenceTimeout: 1.8), 7)
-    XCTAssertEqual(AwakePolicy.emptyCancelAfter(silenceTimeout: 4.0), 7)   // never below 7 s
-    XCTAssertEqual(AwakePolicy.emptyCancelAfter(silenceTimeout: 8.0), 10.5)
-    if case .cancel = AwakePolicy.tick(age: 7.1, quiet: 7.1, questionEmpty: true, silenceTimeout: 1.8, nearTaskLimit: false) {} else { XCTFail() }
+    XCTAssertEqual(AwakePolicy.emptyCancelAfter(silenceTimeout: 1.8), 8)
+    XCTAssertEqual(AwakePolicy.emptyCancelAfter(silenceTimeout: 4.0), 8)   // never below 8 s (silence is capped at 3 s -> 5.5)
+    XCTAssertEqual(AwakePolicy.emptyCancelAfter(silenceTimeout: 8.0), 8)
+    if case .cancel = AwakePolicy.tick(age: 8.1, quiet: 8.1, questionEmpty: true, silenceTimeout: 1.8, nearTaskLimit: false) {} else { XCTFail() }
   }
   func testFinishAfterSilenceOnlyOncePastGrace() {
     if case .finish = AwakePolicy.tick(age: 3, quiet: 1.9, questionEmpty: false, silenceTimeout: 1.8, nearTaskLimit: false) {} else { XCTFail() }
@@ -46,10 +46,10 @@ final class AwakePolicyTests: XCTestCase {
   func testAllEndedRestartsInsteadOfCancelling() {
     // The "drop right away" case: everything ended 0.3 s after the wake phrase, no words yet.
     XCTAssertEqual(AwakePolicy.allEnded(age: 0.3, questionEmpty: true, restartsUsed: 0, silenceTimeout: 1.8), .restartRecognizers)
-    XCTAssertEqual(AwakePolicy.allEnded(age: 4, questionEmpty: true, restartsUsed: 3, silenceTimeout: 1.8), .restartRecognizers)
+    XCTAssertEqual(AwakePolicy.allEnded(age: 4, questionEmpty: true, restartsUsed: 12, silenceTimeout: 1.8), .restartRecognizers)
     XCTAssertEqual(AwakePolicy.allEnded(age: 1, questionEmpty: false, restartsUsed: 0, silenceTimeout: 1.8), .useQuestion)
-    if case .cancel = AwakePolicy.allEnded(age: 2, questionEmpty: true, restartsUsed: 4, silenceTimeout: 1.8) {} else { XCTFail() }
-    if case .cancel = AwakePolicy.allEnded(age: 7.5, questionEmpty: true, restartsUsed: 0, silenceTimeout: 1.8) {} else { XCTFail() }
+    if case .cancel = AwakePolicy.allEnded(age: 2, questionEmpty: true, restartsUsed: 30, silenceTimeout: 1.8) {} else { XCTFail() }
+    if case .cancel = AwakePolicy.allEnded(age: 8.5, questionEmpty: true, restartsUsed: 0, silenceTimeout: 1.8) {} else { XCTFail() }
   }
 
   func testErrorClassification() {

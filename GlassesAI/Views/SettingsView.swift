@@ -12,6 +12,7 @@ struct SettingsView: View {
   @AppStorage(Keys.silenceTimeout) private var silenceTimeout = Defaults.silenceTimeout
   @AppStorage(Keys.includePhoto) private var includePhoto = Defaults.includePhoto
   @AppStorage(Keys.alwaysIncludePhoto) private var alwaysIncludePhoto = Defaults.alwaysIncludePhoto
+  @AppStorage(Keys.searchWeb) private var searchWeb = Defaults.searchWeb
   @AppStorage(Keys.imageDetail) private var imageDetail = Defaults.imageDetail
   @AppStorage(Keys.requireOnDevice) private var requireOnDevice = Defaults.requireOnDevice
   @AppStorage(Keys.allowPhoneMic) private var allowPhoneMic = Defaults.allowPhoneMic
@@ -69,6 +70,12 @@ struct SettingsView: View {
             Slider(value: $silenceTimeout, in: 0.8...4.0, step: 0.1)
           }
           Toggle("Require on-device speech recognition", isOn: $requireOnDevice)
+        }
+
+        Section("Search") {
+          Toggle("Search the web when needed", isOn: $searchWeb)
+          Text("Grok (xAI) can search the web and X when a question needs current information: news, weather, scores, prices, what people are saying. It decides on its own and only searches when needed; each question is capped at 3 search rounds and about 50 searches / 200 X posts a day (roughly $1 at most). Turn this off to answer from Grok's own knowledge only. Not used with ChatGPT.")
+            .font(.footnote).foregroundStyle(.secondary)
         }
 
         Section("Camera") {
