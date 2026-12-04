@@ -34,6 +34,25 @@ xcodebuild -project GlassesAI.xcodeproj -scheme "$SCHEME" -configuration Release
 
 APP="build/Build/Products/Release-iphoneos/$SCHEME.app"
 [ -d "$APP" ] || { echo "!! $APP not found"; exit 1; }
+
+echo "== verifying app icon in $APP =="
+if [ ! -f "$APP/Assets.car" ]; then
+  echo "!! Assets.car missing from the app bundle"; exit 1
+fi
+if ! ls "$APP"/AppIcon*.png >/dev/null 2>&1; then
+  echo "!! no AppIcon PNGs in the app bundle (expected AppIcon60x60@2x.png etc.)"
+  ls -la "$APP" | head -80
+  exit 1
+fi
+ls -la "$APP"/AppIcon*.png "$APP/Assets.car"
+ICON_INFO=$(plutil -extract CFBundleIcons.CFBundlePrimaryIcon json -o - "$APP/Info.plist" 2>/dev/null || true)
+if [ -z "$ICON_INFO" ] || [ "$ICON_INFO" = "null" ]; then
+  echo "!! Info.plist is missing CFBundleIcons/CFBundlePrimaryIcon"
+  plutil -p "$APP/Info.plist" | grep -E "CFBundleIcon|Icon" || true
+  exit 1
+fi
+echo "CFBundlePrimaryIcon: $ICON_INFO"
+
 mkdir -p Payload && cp -R "$APP" Payload/
 zip -qry "$SCHEME-unsigned.ipa" Payload
 rm -rf Payload

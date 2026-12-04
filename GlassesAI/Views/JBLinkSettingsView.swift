@@ -1,17 +1,23 @@
+import AVFoundation
+import PhotosUI
 import SwiftUI
 import UIKit
 
 /// Settings > JB link: import from QR or paste, show only masked secrets, test the webhook.
 struct JBLinkSettingsView: View {
+  @Binding var showScanner: Bool
+  @Binding var pendingQRCode: String?
+  @Binding var scannerError: String?
+
   @AppStorage(Keys.sendNonTrivialToJB) private var sendNonTrivialToJB = Defaults.sendNonTrivialToJB
   @State private var config = JBLinkStore.load()
   @State private var paste = ""
   @State private var secretDraft = ""
   @State private var message: String?
-  @State private var showScanner = false
   @State private var testing = false
   @State private var showPaste = false
   @State private var repoDraft = ""
+  @State private var photoItem: PhotosPickerItem?
 
   var body: some View {
     Section("JB link") {
@@ -43,7 +49,10 @@ struct JBLinkSettingsView: View {
       }
 
       HStack {
-        Button("Import from QR") { showScanner = true }
+        Button("Import from QR") { Task { await requestCameraThenScan() } }
+        PhotosPicker(selection: $photoItem, matching: .images) {
+          Text("Import from Photos")
+        }
         Button("Paste JSON") { showPaste.toggle() }
       }
       .buttonStyle(.bordered)
@@ -78,17 +87,19 @@ struct JBLinkSettingsView: View {
       config = JBLinkStore.load()
       repoDraft = config.resolvedRepo
     }
-    .sheet(isPresented: $showScanner) {
-      NavigationStack {
-        QRScannerView(
-          onCode: { code in showScanner = false; importJSON(code) },
-          onError: { err in message = err }
-        )
-        .ignoresSafeArea()
-        .navigationTitle("Scan QR")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { showScanner = false } } }
-      }
+    .onChange(of: pendingQRCode) { _, code in
+      guard let code, !code.isEmpty else { return }
+      pendingQRCode = nil
+      importJSON(code)
+    }
+    .onChange(of: scannerError) { _, err in
+      guard let err, !err.isEmpty else { return }
+      scannerError = nil
+      message = err
+    }
+    .onChange(of: photoItem) { _, item in
+      guard let item else { return }
+      Task { await importFromPhoto(item) }
     }
   }
 
@@ -100,6 +111,42 @@ struct JBLinkSettingsView: View {
 
   private func labeled(_ title: String, _ value: String) -> some View {
     LabeledContent(title) { Text(value.isEmpty ? "—" : value).foregroundStyle(.secondary) }
+  }
+
+  private func requestCameraThenScan() async {
+    let status = AVCaptureDevice.authorizationStatus(for: .video)
+    let granted: Bool
+    switch status {
+    case .authorized:
+      granted = true
+    case .notDetermined:
+      granted = await AVCaptureDevice.requestAccess(for: .video)
+    default:
+      granted = false
+    }
+    if granted {
+      showScanner = true
+    } else {
+      message = "Camera access is off. Enable it in iOS Settings > Glasses AI, or use Import from Photos to scan a screenshot of the QR."
+    }
+  }
+
+  private func importFromPhoto(_ item: PhotosPickerItem) async {
+    await MainActor.run { photoItem = nil }
+    do {
+      guard let data = try await item.loadTransferable(type: Data.self),
+            let image = UIImage(data: data) else {
+        await MainActor.run { message = "Couldn't read that photo." }
+        return
+      }
+      guard let code = QRCodeImageDetector.string(in: image) else {
+        await MainActor.run { message = "No QR code was found in that photo. Try a clearer screenshot." }
+        return
+      }
+      await MainActor.run { importJSON(code) }
+    } catch {
+      await MainActor.run { message = "Couldn't read that photo." }
+    }
   }
 
   private func pasteSecretFromClipboard() {
@@ -137,11 +184,10 @@ struct JBLinkSettingsView: View {
   }
 
   private func saveRepo() {
-    var next = JBLinkStore.load()
-    next = JBLinkPayload(
-      webhookURL: next.webhookURL,
-      webhookSecret: next.webhookSecret,
-      githubToken: next.githubToken,
+    let next = JBLinkPayload(
+      webhookURL: JBLinkStore.load().webhookURL,
+      webhookSecret: JBLinkStore.load().webhookSecret,
+      githubToken: JBLinkStore.load().githubToken,
       repo: repoDraft
     )
     do {

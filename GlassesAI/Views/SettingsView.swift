@@ -23,6 +23,9 @@ struct SettingsView: View {
   @AppStorage(Keys.grokSpeechSpeed) private var grokSpeechSpeed = Defaults.grokSpeechSpeed
   @AppStorage(Keys.rememberTurns) private var rememberTurns = Defaults.rememberTurns
   @AppStorage(Keys.punchListAutoStopMinutes) private var punchListAutoStopMinutes = Defaults.punchListAutoStopMinutes
+  @State private var showJBQRScanner = false
+  @State private var pendingJBQRCode: String?
+  @State private var jbScannerError: String?
 
   private var punchAutoStop: Binding<Double> {
     Binding(
@@ -127,7 +130,7 @@ struct SettingsView: View {
           Button("Reset to default") { systemPrompt = Defaults.systemPrompt }
         }
 
-        JBLinkSettingsView()
+        JBLinkSettingsView(showScanner: $showJBQRScanner, pendingQRCode: $pendingJBQRCode, scannerError: $jbScannerError)
 
         Section("Diagnostics") {
           LabeledContent("Build", value: Build.flavorDescription)
@@ -139,6 +142,24 @@ struct SettingsView: View {
       .navigationTitle("Settings")
       .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
     }
+    .fullScreenCover(isPresented: $showJBQRScanner) {
+        NavigationStack {
+          QRScannerView(
+            onCode: { code in
+              showJBQRScanner = false
+              pendingJBQRCode = code
+            },
+            onError: { err in
+              showJBQRScanner = false
+              jbScannerError = err
+            }
+          )
+          .ignoresSafeArea()
+          .navigationTitle("Scan QR")
+          .navigationBarTitleDisplayMode(.inline)
+          .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { showJBQRScanner = false } } }
+        }
+      }
   }
 
   @State private var audioRoute = ""
