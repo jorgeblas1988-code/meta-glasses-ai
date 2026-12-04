@@ -361,7 +361,7 @@ final class AssistantCoordinator: ObservableObject {
     do {
       let answer = try await client.ask(
         config: cfg,
-        systemPrompt: LanguagePrompt.withDirective(settings.systemPrompt),
+        systemPrompt: TimeContext.addingTo(LanguagePrompt.withDirective(settings.systemPrompt)),
         history: history.recent(),
         question: question,
         imageJPEG: jpeg,
@@ -401,7 +401,7 @@ final class AssistantCoordinator: ObservableObject {
     return true
   }
 
-  /// Starts the glasses camera, waits up to ~4 s for the first frame, stops it. Only ever runs with the
+  /// Starts the glasses camera, waits up to ~3 s in total for the first frame, stops it. Only ever runs with the
   /// microphone / speech recognition stopped (they starve each other on the Bluetooth link).
   private func grabPhoto(reason: String) async -> Data? {
     if listener.phase != .stopped { listener.stop() }
@@ -411,8 +411,7 @@ final class AssistantCoordinator: ObservableObject {
     }
     let t0 = Date()
     note("🔎 Camera: grabbing a photo (\(reason)), mic paused")
-    await glasses.beginCapture()
-    let jpeg = await glasses.endCapture(waitForFirstFrame: 4.0)
+    let jpeg = await glasses.capturePhoto(totalTimeout: 3.0)
     note("🔎 Camera: done in \(String(format: "%.1f", Date().timeIntervalSince(t0))) s — \(jpeg == nil ? "continuing without a photo" : "photo attached")")
     return jpeg
   }

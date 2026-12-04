@@ -130,7 +130,7 @@ struct ContentView: View {
 
   private var testCard: some View {
     card("Test without speaking") {
-      TextField("Type a question (uses glasses camera)", text: $typedQuestion)
+      TextField("Type a question (photo only if it’s about what you see)", text: $typedQuestion)
         .textFieldStyle(.roundedBorder)
       Button("Ask") { assistant.askTyped(typedQuestion); typedQuestion = "" }
         .buttonStyle(.bordered)

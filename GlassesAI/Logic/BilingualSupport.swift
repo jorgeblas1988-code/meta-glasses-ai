@@ -199,3 +199,29 @@ public enum LanguagePrompt {
     return t.isEmpty ? directive : t + " " + directive
   }
 }
+
+// MARK: - Time context for the system prompt
+
+public enum TimeContext {
+  /// "Friday, Dec 4, 2026, 3:22 PM PST (America/Los_Angeles)"
+  public static func description(for date: Date, timeZone: TimeZone) -> String {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.timeZone = timeZone
+    f.dateFormat = "EEEE, MMM d, yyyy, h:mm a zzz"
+    return "\(f.string(from: date)) (\(timeZone.identifier))"
+  }
+
+  public static func directive(for date: Date, timeZone: TimeZone) -> String {
+    "The user's current local date and time (from their iPhone) is \(description(for: date, timeZone: timeZone)). "
+      + "Use it for any question about the time, date or day, and for time-zone conversions "
+      + "(for example, the time in another city: convert from this time zone). You do have this clock; never say you can't see one."
+  }
+
+  /// Appends the directive (with a fresh clock reading) to a system prompt. Called on every request.
+  public static func addingTo(_ prompt: String, date: Date = Date(), timeZone: TimeZone = .current) -> String {
+    let t = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    let d = directive(for: date, timeZone: timeZone)
+    return t.isEmpty ? d : t + "\n" + d
+  }
+}

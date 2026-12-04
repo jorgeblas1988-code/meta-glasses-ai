@@ -185,7 +185,7 @@ Verified (against Meta's official sources):
   `external-accessory` + `com.meta.ar.wearable` for the Classic path, Hotspot/wifi-info entitlements for the Wi-Fi path).
 - Pure logic (wake word matching, request/response JSON, text cleanup, history, punch-list commands, controller/station
   extraction, current-controller context, CSV/JSON/zip export, add/undo persistence, TTS chunking,
-  Hey JB matching, Send-to-JB config/intents/replies, site/done commands) has **96** passing unit tests (`swift test`).
+  Hey JB matching, Send-to-JB config/intents/replies, site/done commands) has **98** passing unit tests (`swift test`).
 - All Swift files parse (`swiftc -parse`) with Swift 6.1.
 
 **NOT verified (no Mac/iPhone/glasses here, Apple frameworks can't be compiled on Linux):**

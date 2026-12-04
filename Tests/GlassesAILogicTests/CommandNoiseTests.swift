@@ -88,3 +88,22 @@ final class APIKeyProblemTests: XCTestCase {
     XCTAssertTrue(APIKeyProblem.spokenLine(provider: "xAI").contains("paste a new key"))
   }
 }
+
+final class TimeContextTests: XCTestCase {
+  func testDescription() {
+    let tz = TimeZone(identifier: "America/Los_Angeles")!
+    // 2026-12-04 23:22:00 UTC = 3:22 PM PST
+    let date = Date(timeIntervalSince1970: 1_796_426_520)
+    let d = TimeContext.description(for: date, timeZone: tz)
+    XCTAssertTrue(d.hasPrefix("Friday, Dec 4, 2026, 3:22 PM"), d)
+    XCTAssertTrue(d.hasSuffix("(America/Los_Angeles)"), d)
+  }
+  func testPromptGetsFreshClock() {
+    let tz = TimeZone(identifier: "America/Los_Angeles")!
+    let p = TimeContext.addingTo("Base prompt.", date: Date(timeIntervalSince1970: 1_796_426_520), timeZone: tz)
+    XCTAssertTrue(p.hasPrefix("Base prompt."))
+    XCTAssertTrue(p.contains("Friday, Dec 4, 2026"))
+    XCTAssertTrue(p.contains("time-zone conversions"))
+    XCTAssertTrue(TimeContext.addingTo("", timeZone: tz).contains("current local date and time"))
+  }
+}

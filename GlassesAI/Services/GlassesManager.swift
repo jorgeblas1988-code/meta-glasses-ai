@@ -220,6 +220,15 @@ final class GlassesManager: ObservableObject {
     }
   }
 
+  /// Start stream → first frame → stop stream, all within `totalTimeout` seconds (a failure never delays the
+  /// answer by much more than that). Mic / speech recognition must be stopped by the caller.
+  func capturePhoto(totalTimeout: TimeInterval = 3.0) async -> Data? {
+    let started = Date()
+    await beginCapture(sessionTimeout: min(2.0, totalTimeout))
+    let remaining = max(0.5, totalTimeout - Date().timeIntervalSince(started))
+    return await endCapture(waitForFirstFrame: remaining)
+  }
+
   /// Stops the stream and returns the most recent frame as JPEG (nil if no frame arrived).
   /// If the stream was started moments ago, waits briefly for the first frame.
   func endCapture(waitForFirstFrame: TimeInterval = 4.0) async -> Data? {
