@@ -22,6 +22,7 @@ final class WakeWordListener: ObservableObject {
     var requireOnDevice: Bool
     var allowPhoneFallback: Bool
     var mode: ListenMode = .wakeWord
+    var requireWakePhrase: Bool = true
   }
 
   enum ListenerError: LocalizedError {
@@ -89,7 +90,7 @@ final class WakeWordListener: ObservableObject {
     try await Self.requestPermissions()
 
     let m = WakeWordMatcher(phrase: config.wakePhrase)
-    if config.mode == .wakeWord {
+    if config.requireWakePhrase {
       guard m.isValid else { throw ListenerError.invalidWakePhrase }
     }
     guard let rec = SFSpeechRecognizer(locale: Locale(identifier: config.localeID)), rec.isAvailable else {
@@ -145,6 +146,13 @@ final class WakeWordListener: ObservableObject {
 
   var currentMode: ListenMode { config?.mode ?? .wakeWord }
 
+  /// The in-progress utterance (after the wake phrase when one is required), or the live transcript.
+  var partialUtterance: String {
+    let q = currentQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !q.isEmpty { return q }
+    return liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
   // MARK: - Recognition task
 
   private func resetCapture() {
@@ -163,9 +171,9 @@ final class WakeWordListener: ObservableObject {
     req.shouldReportPartialResults = true
     req.taskHint = .dictation
     req.addsPunctuation = false
-    var context = [cfg.wakePhrase] + cfg.startPhrases
+    var context = [cfg.wakePhrase, "hey jay bee", "hey JV", "hey J B", "JB", "jay bee"] + cfg.startPhrases
     if cfg.mode == .utterance {
-      context += ["controller", "station", "undo", "delete last", "stop punch list"]
+      context += ["controller", "station", "undo", "delete last", "stop punch list", "add issue"]
     }
     req.contextualStrings = context.filter { !$0.isEmpty }
     if cfg.requireOnDevice && rec.supportsOnDeviceRecognition {
@@ -224,17 +232,29 @@ final class WakeWordListener: ObservableObject {
   private func process(transcript: String) {
     guard let cfg = config else { return }
 
-    if cfg.mode == .utterance {
+    if cfg.mode == .utterance && !cfg.requireWakePhrase {
       let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !text.isEmpty else { return }
       applyCapture(text: text, announceWake: true)
       return
     }
 
-    if let m = matcher.lastMatch(in: transcript) {
+    if cfg.requireWakePhrase, let m = matcher.lastMatch(in: transcript) {
       applyCapture(text: m.remainder, announceWake: true)
       return
     }
+    if !cfg.requireWakePhrase, cfg.mode == .wakeWord, let m = matcher.lastMatch(in: transcript) {
+      applyCapture(text: m.remainder, announceWake: true)
+      return
+    }
+    // When the wake phrase is not required, treat a finished Q&A utterance as a question.
+    if !cfg.requireWakePhrase, cfg.mode == .wakeWord {
+      let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !text.isEmpty else { return }
+      applyCapture(text: text, announceWake: true)
+      return
+    }
+    if cfg.requireWakePhrase { return }
     for phrase in cfg.startPhrases {
       let sm = WakeWordMatcher(phrase: phrase)
       guard sm.isValid, let m = sm.lastMatch(in: transcript) else { continue }
@@ -335,14 +355,9 @@ final class WakeWordListener: ObservableObject {
       task?.cancel()
       if engine.isRunning { engine.pause() }
     case .ended:
-      guard phase != .stopped, phase != .handoff, let cfg = config else { return }
-      do {
-        try AudioRoute.configure(allowPhoneFallback: cfg.allowPhoneFallback)
-        try engine.start()
-        restartTaskIfNeeded()
-      } catch {
-        onProblem?("Couldn't resume listening after an interruption: \(error.localizedDescription)")
-      }
+      // The assistant coordinator resumes listening after it has saved any in-progress
+      // punch-list item and spoken the "Back on" cue. Do not auto-restart here.
+      break
     @unknown default: break
     }
   }

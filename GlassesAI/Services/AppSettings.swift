@@ -5,6 +5,9 @@ import Foundation
 enum Keys {
   static let provider = "provider"
   static let wakePhrase = "wakePhrase"
+  static let requireWakePhrase = "requireWakePhrase"
+  static let jbWebhookURL = "jbWebhookURL"
+  static let sendNonTrivialToJB = "sendNonTrivialToJB"
   static let systemPrompt = "systemPrompt"
   static let localeID = "localeID"
   static let silenceTimeout = "silenceTimeout"
@@ -25,7 +28,10 @@ enum Keys {
 
 enum Defaults {
   static let provider = AIProvider.xai.rawValue
-  static let wakePhrase = "hey glasses"
+  static let wakePhrase = "Hey JB"
+  static let requireWakePhrase = true
+  static let jbWebhookURL = ""
+  static let sendNonTrivialToJB = false
   static let systemPrompt = """
     You are a voice assistant living in the user's smart glasses. If an image is attached, it is \
     what the user is looking at right now through the glasses camera. Answer out loud in one to \
@@ -49,7 +55,9 @@ enum Defaults {
 
   static func registerAll() {
     var d: [String: Any] = [
-      Keys.provider: provider, Keys.wakePhrase: wakePhrase, Keys.systemPrompt: systemPrompt,
+      Keys.provider: provider, Keys.wakePhrase: wakePhrase, Keys.requireWakePhrase: requireWakePhrase,
+      Keys.jbWebhookURL: jbWebhookURL, Keys.sendNonTrivialToJB: sendNonTrivialToJB,
+      Keys.systemPrompt: systemPrompt,
       Keys.localeID: localeID, Keys.silenceTimeout: silenceTimeout, Keys.includePhoto: includePhoto,
       Keys.imageDetail: imageDetail, Keys.requireOnDevice: requireOnDevice, Keys.allowPhoneMic: allowPhoneMic,
       Keys.keepScreenAwake: keepScreenAwake, Keys.playEarcon: playEarcon, Keys.speechRate: speechRate,
@@ -77,6 +85,9 @@ struct ProviderConfig {
 struct AppSettings {
   var provider: AIProvider
   var wakePhrase: String
+  var requireWakePhrase: Bool
+  var jbWebhookURL: String
+  var sendNonTrivialToJB: Bool
   var systemPrompt: String
   var localeID: String
   var silenceTimeout: Double
@@ -98,6 +109,9 @@ struct AppSettings {
     AppSettings(
       provider: AIProvider(rawValue: d.string(forKey: Keys.provider) ?? "") ?? .xai,
       wakePhrase: d.string(forKey: Keys.wakePhrase) ?? Defaults.wakePhrase,
+      requireWakePhrase: d.object(forKey: Keys.requireWakePhrase) == nil ? Defaults.requireWakePhrase : d.bool(forKey: Keys.requireWakePhrase),
+      jbWebhookURL: d.string(forKey: Keys.jbWebhookURL) ?? "",
+      sendNonTrivialToJB: d.bool(forKey: Keys.sendNonTrivialToJB),
       systemPrompt: d.string(forKey: Keys.systemPrompt) ?? Defaults.systemPrompt,
       localeID: d.string(forKey: Keys.localeID) ?? Defaults.localeID,
       silenceTimeout: d.double(forKey: Keys.silenceTimeout),

@@ -18,12 +18,15 @@ struct GlassesAIApp: App {
     _assistant = StateObject(wrappedValue: AssistantCoordinator(glasses: g))
   }
 
+  @Environment(\.scenePhase) private var scenePhase
+
   var body: some Scene {
     WindowGroup {
       ContentView()
         .environmentObject(glasses)
         .environmentObject(assistant)
         .onOpenURL { url in glasses.handle(url: url) }   // Meta AI -> app callback (registration / permissions)
+        .onChange(of: scenePhase) { _, phase in assistant.scenePhaseDidChange(phase) }
     }
   }
 }

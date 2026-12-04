@@ -2,7 +2,7 @@ import Foundation
 
 /// One field-note captured during Punch List mode: a photo (when the glasses camera delivered one)
 /// plus a description, tagged with the irrigation controller and station. Built for later manual
-/// entry into the existing punch-list site; this app does not upload anywhere.
+/// entry into the existing punch-list site, or upload to the Send-to-JB inbox repo when asked.
 public struct PunchItem: Codable, Equatable, Identifiable, Sendable {
   public enum Status: String, Codable, Sendable {
     case complete
@@ -66,6 +66,13 @@ public struct PunchItem: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
+public enum PunchUploadStatus: String, Codable, Sendable {
+  case local
+  case pending
+  case uploaded
+  case failed
+}
+
 public struct PunchList: Codable, Equatable, Identifiable, Sendable {
   public var id: UUID
   public var title: String
@@ -73,6 +80,10 @@ public struct PunchList: Codable, Equatable, Identifiable, Sendable {
   public var endedAt: Date?
   public var currentController: String?
   public var items: [PunchItem]
+  public var site: String?
+  public var uploadStatus: PunchUploadStatus
+  public var remotePath: String?
+  public var uploadError: String?
 
   public init(
     id: UUID = UUID(),
@@ -80,7 +91,11 @@ public struct PunchList: Codable, Equatable, Identifiable, Sendable {
     startedAt: Date = Date(),
     endedAt: Date? = nil,
     currentController: String? = nil,
-    items: [PunchItem] = []
+    items: [PunchItem] = [],
+    site: String? = nil,
+    uploadStatus: PunchUploadStatus = .local,
+    remotePath: String? = nil,
+    uploadError: String? = nil
   ) {
     self.id = id
     self.title = title
@@ -88,10 +103,48 @@ public struct PunchList: Codable, Equatable, Identifiable, Sendable {
     self.endedAt = endedAt
     self.currentController = PunchItem.cleanTag(currentController)
     self.items = items
+    self.site = PunchItem.cleanTag(site)
+    self.uploadStatus = uploadStatus
+    self.remotePath = remotePath
+    self.uploadError = uploadError
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case id, title, startedAt, endedAt, currentController, items
+    case site, uploadStatus, remotePath, uploadError
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(UUID.self, forKey: .id)
+    title = try c.decode(String.self, forKey: .title)
+    startedAt = try c.decode(Date.self, forKey: .startedAt)
+    endedAt = try c.decodeIfPresent(Date.self, forKey: .endedAt)
+    currentController = try c.decodeIfPresent(String.self, forKey: .currentController)
+    items = try c.decodeIfPresent([PunchItem].self, forKey: .items) ?? []
+    site = try c.decodeIfPresent(String.self, forKey: .site)
+    uploadStatus = try c.decodeIfPresent(PunchUploadStatus.self, forKey: .uploadStatus) ?? .local
+    remotePath = try c.decodeIfPresent(String.self, forKey: .remotePath)
+    uploadError = try c.decodeIfPresent(String.self, forKey: .uploadError)
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(id, forKey: .id)
+    try c.encode(title, forKey: .title)
+    try c.encode(startedAt, forKey: .startedAt)
+    try c.encodeIfPresent(endedAt, forKey: .endedAt)
+    try c.encodeIfPresent(currentController, forKey: .currentController)
+    try c.encode(items, forKey: .items)
+    try c.encodeIfPresent(site, forKey: .site)
+    try c.encode(uploadStatus, forKey: .uploadStatus)
+    try c.encodeIfPresent(remotePath, forKey: .remotePath)
+    try c.encodeIfPresent(uploadError, forKey: .uploadError)
   }
 
   public var nextNumber: Int { (items.map(\.number).max() ?? 0) + 1 }
   public var pendingCount: Int { items.filter { $0.status == .pendingAI }.count }
+  public var needsUpload: Bool { uploadStatus == .pending || uploadStatus == .failed }
 
   public static func defaultTitle(startedAt: Date, timeZone: TimeZone = .current) -> String {
     let f = DateFormatter()
@@ -99,6 +152,33 @@ public struct PunchList: Codable, Equatable, Identifiable, Sendable {
     f.locale = Locale(identifier: "en_US_POSIX")
     f.dateFormat = "MMM d, yyyy, h:mm a"
     return "Punch list — \(f.string(from: startedAt))"
+  }
+
+  /// Folder leaf under punchlists/, e.g. "2026-12-04_111500_costco-murrieta".
+  public func uploadFolderName(now: Date = Date(), timeZone: TimeZone = .current) -> String {
+    let f = DateFormatter()
+    f.timeZone = timeZone
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyy-MM-dd_HHmmss"
+    let stamp = f.string(from: endedAt ?? now)
+    return "\(stamp)_\(PunchList.siteSlug(site))"
+  }
+
+  public static func siteSlug(_ site: String?) -> String {
+    let raw = (site ?? "").lowercased()
+    var out = ""
+    var dash = false
+    for ch in raw {
+      if ch.isLetter || ch.isNumber {
+        out.append(ch)
+        dash = false
+      } else if !dash && !out.isEmpty {
+        out.append("-")
+        dash = true
+      }
+    }
+    while out.hasSuffix("-") { out.removeLast() }
+    return out.isEmpty ? "untitled" : out
   }
 }
 

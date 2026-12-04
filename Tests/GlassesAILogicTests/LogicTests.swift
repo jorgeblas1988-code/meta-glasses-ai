@@ -32,6 +32,24 @@ final class WakeWordTests: XCTestCase {
   func testEmptyPhraseNeverMatches() {
     XCTAssertNil(WakeWordMatcher(phrase: "  ").lastMatch(in: "anything"))
   }
+  func testHeyJBSpokenLetters() {
+    let m = WakeWordMatcher(phrase: "Hey JB")
+    XCTAssertEqual(m.lastMatch(in: "Hey JB, what am I looking at?")?.remainder, "what am I looking at?")
+    XCTAssertEqual(m.lastMatch(in: "hey jay bee add issue station 3 leaking")?.remainder, "add issue station 3 leaking")
+    XCTAssertEqual(m.lastMatch(in: "hey JV what's that")?.remainder, "what's that")
+    XCTAssertEqual(m.lastMatch(in: "a JB stop punch list")?.remainder, "stop punch list")
+    XCTAssertEqual(m.lastMatch(in: "hey jb")?.remainder, "")
+    XCTAssertEqual(m.lastMatch(in: "Hey J B, undo")?.remainder, "undo")
+  }
+  func testHeyJBDoesNotMatchAJob() {
+    XCTAssertNil(WakeWordMatcher(phrase: "Hey JB").lastMatch(in: "a job at the store"))
+    XCTAssertNil(WakeWordMatcher(phrase: "Hey JB").lastMatch(in: "the weather is nice today"))
+  }
+  func testStrippingPrefix() {
+    let m = WakeWordMatcher(phrase: "Hey JB")
+    XCTAssertEqual(m.strippingPrefix("Hey jay bee, add issue leaking"), "add issue leaking")
+    XCTAssertEqual(m.strippingPrefix("just a typed note"), "just a typed note")
+  }
 }
 
 final class ChatPayloadTests: XCTestCase {
@@ -111,5 +129,62 @@ final class TextTests: XCTestCase {
     let second = String(repeating: "B", count: 40) + "."
     let chunks = TextCleaner.chunksForTTS(first + " " + second, maxChunk: 100, hardCap: 30)
     XCTAssertEqual(chunks, [first])
+  }
+}
+
+final class JBLinkTests: XCTestCase {
+  func testJBLinkPayloadParse() throws {
+    let json = """
+    {"v":1,"webhookURL":"https://example.com/hook","webhookSecret":"s3cret-value","githubToken":"ghp_abcdefghij","repo":"jorgeblas1988-code/glasses-ai-inbox"}
+    """
+    let p = try JBLinkPayload.parse(json)
+    XCTAssertEqual(p.webhookURL, "https://example.com/hook")
+    XCTAssertEqual(p.owner, "jorgeblas1988-code")
+    XCTAssertEqual(p.repoName, "glasses-ai-inbox")
+    XCTAssertTrue(p.webhookReady)
+    XCTAssertTrue(p.githubReady)
+    XCTAssertTrue(p.maskedSecret().hasPrefix("••••"))
+    XCTAssertFalse(p.maskedSecret().contains("s3cret-value"))
+    XCTAssertFalse(p.maskedToken().contains("ghp_abcdefghij"))
+  }
+
+  func testJBLinkPayloadRejectsGarbage() {
+    XCTAssertThrowsError(try JBLinkPayload.parse("not json"))
+    XCTAssertThrowsError(try JBLinkPayload.parse("{}"))
+  }
+
+  func testTellJBIntent() {
+    XCTAssertEqual(AssistantIntent.tellJBText(from: "tell JB to order more heads"), "to order more heads")
+    XCTAssertEqual(AssistantIntent.tellJBText(from: "Ask JB, what's the plan?"), "what's the plan?")
+    XCTAssertEqual(AssistantIntent.tellJBText(from: "send to jb"), "")
+    XCTAssertNil(AssistantIntent.tellJBText(from: "what am I looking at?"))
+  }
+
+  func testNonTrivialSplit() {
+    XCTAssertFalse(AssistantIntent.isNonTrivial("what am I looking at?"))
+    XCTAssertFalse(AssistantIntent.isNonTrivial("what's that"))
+    XCTAssertTrue(AssistantIntent.isNonTrivial("please email the site manager about the leak at station 12"))
+    XCTAssertTrue(AssistantIntent.isNonTrivial("tell JB we need a valve"))
+  }
+
+  func testReplyParseSingleAndArray() throws {
+    let id = UUID()
+    let one = try JSONSerialization.data(withJSONObject: ["requestId": id.uuidString, "text": "On it."])
+    XCTAssertEqual(JBReply.parse(one).first?.text, "On it.")
+    XCTAssertEqual(JBReply.parse(one).first?.requestId, id)
+    let many = try JSONSerialization.data(withJSONObject: [
+      "replies": [
+        ["requestId": id.uuidString, "text": "First"],
+        ["request_id": UUID().uuidString, "message": "Second"],
+      ]
+    ])
+    XCTAssertEqual(JBReply.parse(many).count, 2)
+    XCTAssertEqual(JBReply.parse(Data("{}".utf8)), [])
+  }
+
+  func testSiteSlug() {
+    XCTAssertEqual(PunchList.siteSlug("Costco Murrieta"), "costco-murrieta")
+    XCTAssertEqual(PunchList.siteSlug(nil), "untitled")
+    XCTAssertEqual(PunchList.siteSlug("  "), "untitled")
   }
 }

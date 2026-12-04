@@ -6,6 +6,7 @@ struct SettingsView: View {
 
   @AppStorage(Keys.provider) private var providerRaw = Defaults.provider
   @AppStorage(Keys.wakePhrase) private var wakePhrase = Defaults.wakePhrase
+  @AppStorage(Keys.requireWakePhrase) private var requireWakePhrase = Defaults.requireWakePhrase
   @AppStorage(Keys.systemPrompt) private var systemPrompt = Defaults.systemPrompt
   @AppStorage(Keys.localeID) private var localeID = Defaults.localeID
   @AppStorage(Keys.silenceTimeout) private var silenceTimeout = Defaults.silenceTimeout
@@ -47,9 +48,10 @@ struct SettingsView: View {
         }
 
         Section("Wake word") {
+          Toggle("Require wake phrase", isOn: $requireWakePhrase)
           TextField("Wake phrase", text: $wakePhrase)
             .textInputAutocapitalization(.never).autocorrectionDisabled()
-          Text("Two or three syllables work best (e.g. “hey glasses”, “computer”, “hey jarvis”). Matching is fuzzy, so it still triggers on small mis-hearings.")
+          Text("When this is on (the default), both Q&A and punch-list listening only act on utterances that start with the phrase — for example “Hey JB, what’s leaking?” or “Hey JB, add issue station 3 leaking.” Typed notes do not need it. Matching is fuzzy, so “hey jay bee”, “hey JV” and “a JB” still count. Turn it off to act on every utterance.")
             .font(.footnote).foregroundStyle(.secondary)
           Picker("Language", selection: $localeID) {
             ForEach(["en-US", "en-GB", "es-US", "es-MX", "es-ES", "fr-FR", "de-DE", "pt-BR", "it-IT"], id: \.self) { Text($0).tag($0) }
@@ -111,7 +113,7 @@ struct SettingsView: View {
             Text("Auto-stop after \(punchListAutoStopMinutes) minutes")
             Slider(value: punchAutoStop, in: 5...120, step: 5)
           }
-          Text("During a punch list the screen may lock; listening stays on through the audio background mode. Each spoken note is saved on this phone (photo, controller, station, description) for later entry into your punch-list site — nothing is uploaded.")
+          Text("During a punch list the screen may lock; listening stays on through the audio background mode. Each spoken note is saved on this phone (photo, controller, station, description). “Done / Send” or “Hey JB, done” can upload a finished list to your JB inbox; the local copy stays on the phone.")
             .font(.footnote).foregroundStyle(.secondary)
         }
 
@@ -124,6 +126,8 @@ struct SettingsView: View {
           TextEditor(text: $systemPrompt).frame(minHeight: 120)
           Button("Reset to default") { systemPrompt = Defaults.systemPrompt }
         }
+
+        JBLinkSettingsView()
 
         Section("Diagnostics") {
           LabeledContent("Build", value: Build.flavorDescription)

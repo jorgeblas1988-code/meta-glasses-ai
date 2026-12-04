@@ -4,7 +4,8 @@ import SwiftUI
 import UIKit
 
 /// The brain: wake word -> (camera on) -> question -> frame grab -> AI -> spoken answer -> listen again.
-/// Also owns Punch List mode: continuous no-wake-word listening, one item per utterance.
+/// Also owns Punch List mode: wake-phrase (or continuous) listening, one item per utterance,
+/// optional Send-to-JB upload, and phone-call interruption handling.
 @MainActor
 final class AssistantCoordinator: ObservableObject {
   enum State: Equatable {
@@ -14,6 +15,7 @@ final class AssistantCoordinator: ObservableObject {
     case heardWake
     case thinking
     case speaking
+    case paused(String)
     case failed(String)
 
     var label: String {
@@ -24,6 +26,7 @@ final class AssistantCoordinator: ObservableObject {
       case .heardWake: return "Listening to your question…"
       case .thinking: return "Thinking…"
       case .speaking: return "Speaking"
+      case .paused(let m): return m
       case .failed(let m): return m
       }
     }
@@ -53,6 +56,7 @@ final class AssistantCoordinator: ObservableObject {
   let glasses: GlassesManager
   let listener = WakeWordListener()
   let store = PunchListRepository()
+  let jb = JBClient.shared
   private let speaker = Speaker()
   private let client = ChatClient()
   private var history = ConversationHistory()
@@ -62,6 +66,8 @@ final class AssistantCoordinator: ObservableObject {
   private var resumeWakeWordAfterPunch = false
   private var sessionTask: Task<Void, Never>?
   private var punchTimerTask: Task<Void, Never>?
+  private var audioInterrupted = false
+  private var audioObservers: [NSObjectProtocol] = []
 
   init(glasses: GlassesManager) {
     self.glasses = glasses
@@ -69,7 +75,10 @@ final class AssistantCoordinator: ObservableObject {
     listener.onWakeCancelled = { [weak self] in self?.wakeCancelled() }
     listener.onQuestion = { [weak self] q in self?.questionHeard(q) }
     listener.onProblem = { [weak self] msg in self?.fail(msg) }
+    observeAudioSession()
     reloadLists()
+    jb.startPollingIfNeeded()
+    Task { await self.retryPendingUploads(speakResult: false) }
   }
 
   var statusLabel: String {
@@ -79,6 +88,7 @@ final class AssistantCoordinator: ObservableObject {
       case .heardWake: return "Punch list — capturing"
       case .thinking: return "Punch list — saving item…"
       case .speaking: return "Punch list — speaking"
+      case .paused(let m): return "Punch list — \(m)"
       case .starting: return "Starting punch list…"
       default: return state.label
       }
@@ -147,6 +157,22 @@ final class AssistantCoordinator: ObservableObject {
   func undoLastPunchItem() {
     guard punchListActive else { return }
     sessionTask = Task { await undoLastItemAndSpeak() }
+  }
+
+  /// Ends the current punch list and uploads it to the JB inbox (Done / “Hey JB, done”).
+  func sendCurrentPunchList() {
+    sessionTask = Task { await finishAndSendPunchList() }
+  }
+
+  func setPunchSite(_ name: String) {
+    sessionTask = Task { await applySite(name, speak: punchListActive) }
+  }
+
+  func scenePhaseDidChange(_ phase: ScenePhase) {
+    if phase == .active {
+      jb.sceneBecameActive()
+      Task { await self.retryPendingUploads(speakResult: self.state.isRunning); await self.speakNewJBReplies() }
+    }
   }
 
   /// Test helper: ask a typed question (uses the glasses camera if connected).
@@ -223,12 +249,16 @@ final class AssistantCoordinator: ObservableObject {
         silenceTimeout: settings.silenceTimeout,
         requireOnDevice: settings.requireOnDevice,
         allowPhoneFallback: settings.allowPhoneMic,
-        mode: mode))
+        mode: mode,
+        requireWakePhrase: settings.requireWakePhrase))
       state = .listening
       if mode == .utterance {
-        note("Punch list listening — \(listener.routeSummary)\(listener.usingOnDevice ? " • on-device speech" : " • server speech")")
-      } else {
+        let hint = settings.requireWakePhrase ? " — say “\(settings.wakePhrase)”, then the note" : ""
+        note("Punch list listening\(hint) — \(listener.routeSummary)\(listener.usingOnDevice ? " • on-device speech" : " • server speech")")
+      } else if settings.requireWakePhrase {
         note("Listening for “\(settings.wakePhrase)” — \(listener.routeSummary)\(listener.usingOnDevice ? " • on-device speech" : " • server speech (on-device unavailable)")")
+      } else {
+        note("Listening (no wake phrase) — \(listener.routeSummary)")
       }
     } catch {
       fail(error.localizedDescription)
@@ -260,6 +290,10 @@ final class AssistantCoordinator: ObservableObject {
       sessionTask = Task { await handlePunchUtterance(question) }
       return
     }
+    if let msg = AssistantIntent.tellJBText(from: question) {
+      sessionTask = Task { await sendToJBAndResume(msg.isEmpty ? question : msg) }
+      return
+    }
     let command = PunchCommandParser.classify(question)
     if case .start(let title) = command {
       resumeWakeWordAfterPunch = true
@@ -278,6 +312,19 @@ final class AssistantCoordinator: ObservableObject {
     if ["forget that", "new conversation", "start over", "clear memory"].contains(where: { lower.contains($0) }) {
       history.clear()
       await speakAndResume("Okay, starting fresh.")
+      return
+    }
+
+    if let msg = AssistantIntent.tellJBText(from: question) {
+      if settings.includePhoto, captureStarted || glasses.streamState != .stopped { _ = await glasses.endCapture() }
+      captureStarted = false
+      await sendToJBAndResume(msg.isEmpty ? question : msg)
+      return
+    }
+    if settings.sendNonTrivialToJB, AssistantIntent.isNonTrivial(question) {
+      if settings.includePhoto, captureStarted || glasses.streamState != .stopped { _ = await glasses.endCapture() }
+      captureStarted = false
+      await sendToJBAndResume(question)
       return
     }
 
@@ -329,7 +376,7 @@ final class AssistantCoordinator: ObservableObject {
 
   private func speakAndResume(_ text: String) async {
     await speak(text)
-    guard !Task.isCancelled, state == .speaking else { return }
+    guard !Task.isCancelled, !audioInterrupted, state == .speaking else { return }
     if !resumeListening {
       glasses.stopCamera()
       AudioRoute.deactivate()
@@ -341,6 +388,7 @@ final class AssistantCoordinator: ObservableObject {
   }
 
   private func speak(_ text: String) async {
+    if audioInterrupted { return }
     state = .speaking
     do { try AudioRoute.configure(allowPhoneFallback: settings.allowPhoneMic) } catch { note(error.localizedDescription) }
     let xaiKey = KeychainStore.get(account: AIProvider.xai.keychainAccount)
@@ -377,7 +425,8 @@ final class AssistantCoordinator: ObservableObject {
     let keyNote = settings.activeConfig.apiKey?.isEmpty != false
       ? " No API key is saved, so I'll store the raw notes and you can fill in the details later."
       : ""
-    await speak("Punch list started. Say the controller, then the station and the problem. I'll remember the controller until you change it.\(keyNote)")
+    let phrase = settings.requireWakePhrase ? "Say “\(settings.wakePhrase)”, then " : "Say "
+    await speak("Punch list started. \(phrase)the controller, station and the problem. You can name the site by saying “site”, then the property. When you're finished, say “done” to send it to JB. I'll remember the controller until you change it.\(keyNote)")
     guard !Task.isCancelled, punchListActive else { return }
     try? await Task.sleep(nanoseconds: 600_000_000)
     if listener.phase == .stopped { await startListening(mode: .utterance) }
@@ -385,7 +434,10 @@ final class AssistantCoordinator: ObservableObject {
   }
 
   private func handlePunchUtterance(_ utterance: String) async {
-    let spoken = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+    var spoken = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+    if settings.requireWakePhrase {
+      spoken = WakeWordMatcher(phrase: settings.wakePhrase).strippingPrefix(spoken)
+    }
     lastQuestion = spoken
     if spoken.isEmpty {
       discardCapture()
@@ -400,6 +452,12 @@ final class AssistantCoordinator: ObservableObject {
     case .stop:
       discardCapture()
       await finishPunchList(spoken: punchStopSummary(), resumeWakeWord: resumeWakeWordAfterPunch)
+    case .done:
+      discardCapture()
+      await finishAndSendPunchList()
+    case .setSite(let name):
+      discardCapture()
+      await applySite(name, speak: true)
     case .undoLast:
       discardCapture()
       await undoLastItemAndSpeak()
@@ -592,7 +650,7 @@ final class AssistantCoordinator: ObservableObject {
 
   private func speakAndResumePunch(_ text: String) async {
     await speak(text)
-    guard !Task.isCancelled, punchListActive else { return }
+    guard !Task.isCancelled, !audioInterrupted, punchListActive else { return }
     if shouldAutoStop() {
       await finishPunchList(spoken: punchStopSummary(auto: true), resumeWakeWord: resumeWakeWordAfterPunch)
       return
@@ -669,5 +727,238 @@ final class AssistantCoordinator: ObservableObject {
   private func note(_ text: String) {
     log.insert(LogEntry(text: text), at: 0)
     if log.count > 60 { log.removeLast(log.count - 60) }
+  }
+
+  // MARK: - Send to JB
+
+  private func sendToJBAndResume(_ text: String) async {
+    let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if body.isEmpty {
+      await speakAndResume("What should I tell JB?")
+      return
+    }
+    lastQuestion = body
+    do {
+      _ = try await jb.sendCommand(text: body)
+      note("Sent to JB: \(body)")
+      await speakAndResume("Sent to JB.")
+    } catch {
+      note("Couldn't send to JB: \(error.localizedDescription)")
+      await speakAndResume(error.localizedDescription)
+    }
+  }
+
+  private func applySite(_ name: String, speak: Bool) async {
+    let cleaned = PunchItem.cleanTag(name)
+    guard let cleaned else {
+      if speak { await speakAndResumePunch("I didn't catch the site name.") }
+      return
+    }
+    if var list = currentList {
+      list.site = cleaned
+      try? store.save(list)
+      currentList = list
+      reloadLists()
+    }
+    note("Site: \(cleaned)")
+    if speak { await speakAndResumePunch("Okay, site \(cleaned).") }
+  }
+
+  private func finishAndSendPunchList() async {
+    guard punchListActive || currentList != nil else {
+      await speakAndResume("There's no punch list to send.")
+      return
+    }
+    if punchListActive {
+      punchTimerTask?.cancel()
+      punchTimerTask = nil
+      punchListActive = false
+      punchStartedAt = nil
+    }
+    discardCapture()
+    listener.stop()
+    speaker.stop()
+    guard var list = currentList else {
+      await speakAndResume("I lost the punch list.")
+      return
+    }
+    list.endedAt = list.endedAt ?? Date()
+    list.uploadStatus = .pending
+    list.uploadError = nil
+    try? store.save(list)
+    currentList = list
+    reloadLists()
+    note("Punch list ended, sending \(list.items.count) items to JB.")
+    await uploadListAndNotify(list, speakResult: true)
+    if resumeWakeWordAfterPunch, resumeListening, !audioInterrupted {
+      try? await Task.sleep(nanoseconds: 600_000_000)
+      UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
+      await startListening(mode: .wakeWord)
+    } else if !audioInterrupted {
+      AudioRoute.deactivate()
+      UIApplication.shared.isIdleTimerDisabled = false
+      if case .paused = state { } else { state = .off }
+    }
+  }
+
+  private func uploadListAndNotify(_ list: PunchList, speakResult: Bool = true) async {
+    var list = list
+    do {
+      let path = try await jb.uploadPunchList(list) { id, name in
+        self.store.photoData(listID: id, fileName: name)
+      }
+      list.uploadStatus = .uploaded
+      list.remotePath = path
+      list.uploadError = nil
+      try? store.save(list)
+      currentList = list
+      reloadLists()
+      do {
+        _ = try await jb.sendPunchListNotice(path: path, itemCount: list.items.count, site: list.site)
+      } catch {
+        note("Uploaded the list, but the JB webhook failed: \(error.localizedDescription)")
+      }
+      let n = list.items.count
+      let spoken = n == 1 ? "Sent 1 item to JB." : "Sent \(n) items to JB."
+      note(spoken + " \(path)")
+      if speakResult { await speak(spoken) }
+    } catch {
+      list.uploadStatus = .pending
+      list.uploadError = error.localizedDescription
+      try? store.save(list)
+      currentList = list
+      reloadLists()
+      note("Upload pending: \(error.localizedDescription)")
+      if speakResult {
+        await speak("I couldn't send the punch list yet. I'll retry when you're back online. Nothing was deleted.")
+      }
+    }
+  }
+
+  private func retryPendingUploads(speakResult: Bool) async {
+    reloadLists()
+    let due = lists.filter { $0.needsUpload }
+    for list in due {
+      await uploadListAndNotify(list, speakResult: speakResult)
+    }
+  }
+
+  private func speakNewJBReplies() async {
+    let delivered = await jb.pollOnce()
+    for item in delivered {
+      if audioInterrupted { break }
+      note("JB reply: \(item.text)")
+      lastAnswer = item.text
+      await speak(item.text)
+    }
+  }
+
+  // MARK: - Phone call / audio interruptions
+
+  private func observeAudioSession() {
+    let nc = NotificationCenter.default
+    let session = AVAudioSession.sharedInstance()
+    audioObservers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] note in
+      guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+            let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+      Task { @MainActor in
+        if type == .began { self?.handleInterruptionBegan() }
+        else if type == .ended { self?.handleInterruptionEnded() }
+      }
+    })
+  }
+
+  private func handleInterruptionBegan() {
+    guard state.isRunning || punchListActive else { return }
+    if case .paused = state { return }
+    audioInterrupted = true
+    speaker.stop()
+    let partial = listener.partialUtterance
+    let midCapture = state == .heardWake || (punchListActive && !partial.isEmpty && listener.phase == .awake)
+    listener.stop()
+    if punchListActive {
+      if var list = currentList {
+        try? store.save(list)
+        currentList = list
+      }
+      if midCapture || captureStarted {
+        Task { await self.saveInProgressPunchItem(partial) }
+      } else {
+        glasses.stopCamera()
+        captureStarted = false
+      }
+    } else if captureStarted {
+      glasses.stopCamera()
+      captureStarted = false
+    }
+    state = .paused("Paused - phone call")
+    note("Paused — phone call. Punch list and saved items are safe.")
+  }
+
+  private func saveInProgressPunchItem(_ partial: String) async {
+    var jpeg: Data?
+    if captureStarted || glasses.streamState != .stopped {
+      jpeg = await glasses.endCapture()
+    }
+    captureStarted = false
+    let text = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard var list = currentList else { return }
+    if text.isEmpty && jpeg == nil { return }
+    let spoken = text.isEmpty ? "Interrupted before the note was finished." : text
+    var extraction = PunchFieldParser.parseTranscript(spoken)
+    let resolved = extraction.resolved(currentController: list.currentController)
+    extraction = resolved.extraction
+    list.currentController = resolved.newCurrent
+    let draft = PunchItem(
+      number: list.nextNumber,
+      controller: extraction.controller,
+      station: extraction.station,
+      description: extraction.description.isEmpty ? spoken : extraction.description,
+      rawTranscript: spoken,
+      status: .pendingAI,
+      aiError: "Saved during a phone call"
+    )
+    do {
+      let saved = try store.addItem(draft, photos: jpeg.map { [$0] } ?? [], to: &list)
+      currentList = list
+      reloadLists()
+      note("Saved in-progress item \(saved.number) before pausing.")
+    } catch {
+      try? store.save(list)
+      currentList = list
+      note("Couldn't save the in-progress item: \(error.localizedDescription)")
+    }
+  }
+
+  private func handleInterruptionEnded() {
+    var paused = false
+    if case .paused = state { paused = true }
+    guard audioInterrupted || paused else { return }
+    audioInterrupted = false
+    // Always resume, even when shouldResume is false — user asked to pick up where they left off.
+    sessionTask = Task { await self.resumeAfterInterruption() }
+  }
+
+  private func resumeAfterInterruption() async {
+    if state == .thinking {
+      // An item may still be saving; listening will resume after that path finishes
+      // if audioInterrupted is now false.
+      return
+    }
+    do { try AudioRoute.configure(allowPhoneFallback: settings.allowPhoneMic) } catch {
+      note(error.localizedDescription)
+    }
+    let controller = currentList?.currentController
+    let cue = controller.map { "Back on, controller \($0)." } ?? "Back on."
+    note(cue)
+    await speak(cue)
+    guard !Task.isCancelled, !audioInterrupted else { return }
+    if punchListActive {
+      await startListening(mode: .utterance)
+    } else if resumeListening {
+      await startListening(mode: .wakeWord)
+    } else {
+      state = .off
+    }
   }
 }

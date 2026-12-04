@@ -134,8 +134,18 @@ Apple's speech recognizer dies after about a minute; the app restarts it automat
 
 ## 8. How it works
 - **Wake word**: `AVAudioEngine` taps the glasses' Bluetooth HFP microphone (same method as Meta's CameraAccess sample) →
-  `SFSpeechRecognizer` (on-device, restarted every ~50 s) → `WakeWordMatcher` (fuzzy; tolerant of mis-hearings). The mic is
+  `SFSpeechRecognizer` (on-device, restarted every ~50 s) → `WakeWordMatcher` (fuzzy; tolerant of mis-hearings, letter
+  initialisms like “Hey JB” / “hey jay bee” / “hey JV”). With the setting on (default), both Q&A and punch-list listening
+  only act on utterances that start with the wake phrase; typed notes do not need it. The mic is
   turned off while the AI thinks/speaks, so it never hears itself.
+- **Interruptions**: a phone call or Siri pauses listening, stops TTS, and keeps the punch list; in-progress notes are
+  saved immediately. When the call ends, the app resumes and says “Back on, controller X”.
+- **Send to JB**: optional webhook + private GitHub inbox (`jorgeblas1988-code/glasses-ai-inbox` by default). Config
+  (URL, webhook secret, GitHub token, repo) is imported from a QR or pasted JSON and stored only in the Keychain.
+  “Hey JB, tell JB …” (and, if enabled, other non-trivial requests) POSTs a command and then polls
+  `replies/latest.json` every 10 s for up to 15 minutes. “Hey JB, done” (or **Done / Send**) ends the punch list,
+  uploads resized JPEGs + `list.json` under `punchlists/<timestamp>_<site-slug>/`, then notifies the webhook.
+  Local copies stay on the phone until a successful upload, and failed uploads are retried later.
 - **Camera**: only on demand. On wake the app starts a short DAT stream (`.raw`, 504×896, 7 fps), keeps the freshest frame as
   JPEG while you talk, grabs it when you finish, then stops the camera (saves battery; in Wi-Fi mode frees the phone's internet).
 - **AI**: `POST {base}/chat/completions` with a base64 `image_url` part. xAI = `https://api.x.ai/v1`, OpenAI =
@@ -155,7 +165,8 @@ Verified (against Meta's official sources):
 - Info.plist keys (MWDAT dict, URL scheme + `metaWearablesAction` callback, background modes, Bluetooth/local-network keys,
   `external-accessory` + `com.meta.ar.wearable` for the Classic path, Hotspot/wifi-info entitlements for the Wi-Fi path).
 - Pure logic (wake word matching, request/response JSON, text cleanup, history, punch-list commands, controller/station
-  extraction, current-controller context, CSV/JSON/zip export, add/undo persistence, TTS chunking) has **34** passing unit tests (`swift test`).
+  extraction, current-controller context, CSV/JSON/zip export, add/undo persistence, TTS chunking,
+  Hey JB matching, Send-to-JB config/intents/replies, site/done commands) has **45** passing unit tests (`swift test`).
 - All Swift files parse (`swiftc -parse`) with Swift 6.1.
 
 **NOT verified (no Mac/iPhone/glasses here, Apple frameworks can't be compiled on Linux):**

@@ -203,3 +203,35 @@ final class PunchStoreTests: XCTestCase {
     }
   }
 }
+
+final class PunchCommandExtraTests: XCTestCase {
+  func testDoneAndSiteCommands() {
+    XCTAssertEqual(PunchCommandParser.classify("done"), .done)
+    XCTAssertEqual(PunchCommandParser.classify("I'm done"), .done)
+    XCTAssertEqual(PunchCommandParser.classify("send to JB"), .done)
+    XCTAssertEqual(
+      PunchCommandParser.classify(WakeWordMatcher(phrase: "Hey JB").strippingPrefix("Hey JB, I'm done")),
+      .done)
+    if case .setSite(let name) = PunchCommandParser.classify("site Costco Murrieta") {
+      XCTAssertEqual(name.lowercased(), "costco murrieta")
+    } else { XCTFail("expected setSite") }
+    if case .setSite(let name) = PunchCommandParser.classify("set property Park Place") {
+      XCTAssertTrue(name.lowercased().contains("park place"))
+    } else { XCTFail("expected setSite") }
+    if case .item = PunchCommandParser.classify("station 2 is leaking") {} else { XCTFail() }
+    XCTAssertEqual(PunchCommandParser.classify("stop punch list"), .stop)
+  }
+
+  func testOldPunchListJSONStillDecodes() throws {
+    let id = UUID()
+    let json = """
+    {"id":"\(id.uuidString)","title":"Old list","startedAt":"2026-01-01T00:00:00Z","items":[]}
+    """
+    let dec = JSONDecoder()
+    dec.dateDecodingStrategy = .iso8601
+    let list = try dec.decode(PunchList.self, from: Data(json.utf8))
+    XCTAssertEqual(list.title, "Old list")
+    XCTAssertEqual(list.uploadStatus, .local)
+    XCTAssertNil(list.site)
+  }
+}

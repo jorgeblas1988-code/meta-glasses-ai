@@ -25,6 +25,7 @@ struct ContentView: View {
               .clipShape(RoundedRectangle(cornerRadius: 12))
           }
           conversationCard
+          jbInboxCard
           testCard
           logCard
         }
@@ -109,9 +110,7 @@ struct ContentView: View {
       .buttonStyle(.borderedProminent)
       .tint(assistant.state.isRunning ? .red : .blue)
       .controlSize(.large)
-      Text(assistant.punchListActive
-           ? "Just describe each problem. Say “undo” or “stop punch list”."
-           : "Say “\(AppSettings.load().wakePhrase)”, then your question. Or say “start punch list”.")
+      Text(assistantHelp)
         .font(.footnote).foregroundStyle(.secondary)
       if assistant.state == .speaking { Button("Stop talking") { assistant.stopSpeaking() }.buttonStyle(.bordered) }
     }
@@ -156,6 +155,7 @@ struct ContentView: View {
       switch assistant.state {
       case .listening: return .green
       case .heardWake: return .yellow
+      case .paused: return .gray
       case .failed: return .red
       default: return .orange
       }
@@ -165,6 +165,7 @@ struct ContentView: View {
     case .failed: return .red
     case .listening: return .green
     case .heardWake: return .yellow
+    case .paused: return .orange
     default: return .blue
     }
   }
@@ -181,6 +182,12 @@ struct ContentView: View {
             Text(n == 1 ? "1 item" : "\(n) items").font(.headline)
           }
         }
+        if let site = assistant.currentList?.site {
+          Text("Site: \(site)").font(.subheadline)
+        } else {
+          Text("No site yet — say “\(AppSettings.load().wakePhrase), site Costco Murrieta” or type it below.")
+            .font(.footnote).foregroundStyle(.secondary)
+        }
         if let c = assistant.currentList?.currentController {
           Text("Current controller: \(c)").font(.subheadline)
         } else {
@@ -193,6 +200,7 @@ struct ContentView: View {
         HStack {
           Button("Undo last") { assistant.undoLastPunchItem() }
             .disabled(assistant.currentList?.items.isEmpty != false)
+          Button("Done / Send") { assistant.sendCurrentPunchList() }
           Button("Stop punch list", role: .destructive) { assistant.stopPunchList() }
         }
         .buttonStyle(.bordered)
@@ -202,8 +210,9 @@ struct ContentView: View {
           Button("Add") { assistant.askTyped(typedPunch); typedPunch = "" }
             .disabled(typedPunch.isEmpty || assistant.state != .listening && assistant.state.isRunning)
         }
+        PunchSiteField { assistant.setPunchSite($0) }
       } else {
-        Text("Walk a site hands-free: each note becomes a photo + controller, station and description, saved on this phone for later entry into your punch list site. Not uploaded automatically.")
+        Text("Walk a site hands-free: each note becomes a photo + controller, station and description, saved on this phone. When you are done, send the list to JB or export a zip for later entry into your punch list site.")
           .font(.footnote).foregroundStyle(.secondary)
         Button {
           assistant.startPunchList()
@@ -233,6 +242,42 @@ struct ContentView: View {
     }.font(.footnote)
   }
 
+  private var assistantHelp: String {
+    let phrase = AppSettings.load().wakePhrase
+    let require = AppSettings.load().requireWakePhrase
+    if assistant.punchListActive {
+      if require {
+        return "Say “\(phrase)”, then the controller, station and the problem. Say “\(phrase), site …” to name the property, “undo” to drop the last item, or “\(phrase), done” to send the list to JB. You can also type a note."
+      }
+      return "Describe each problem. Say “site …”, “undo”, or “done” to send the list to JB. You can also type a note."
+    }
+    if require {
+      return "Say “\(phrase)”, then your question. “Tell JB …” sends a message to JB. Or say “start punch list”."
+    }
+    return "Speak a question, or say “tell JB …” to send a message. Or say “start punch list”."
+  }
+
+  private var jbInboxCard: some View {
+    card("JB inbox") {
+      if assistant.jb.pendingCount > 0 {
+        Text("Waiting for \(assistant.jb.pendingCount) reply\(assistant.jb.pendingCount == 1 ? "" : "s") from JB.")
+          .font(.footnote).foregroundStyle(.secondary)
+      }
+      if assistant.jb.inbox.isEmpty && assistant.jb.pendingCount == 0 {
+        Text("Replies from JB will show up here.").font(.footnote).foregroundStyle(.secondary)
+      }
+      ForEach(assistant.jb.inbox.prefix(8)) { item in
+        VStack(alignment: .leading, spacing: 2) {
+          Text(item.text)
+          Text(item.receivedAt.formatted(date: .omitted, time: .shortened))
+            .font(.caption2).foregroundStyle(.secondary)
+        }
+        .font(.footnote)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+  }
+
   private func card<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {
     VStack(alignment: .leading, spacing: 8) {
       Text(title.uppercased()).font(.caption.bold()).foregroundStyle(.secondary)
@@ -250,6 +295,19 @@ private struct LiveTranscriptView: View {
   var body: some View {
     if !listener.liveTranscript.isEmpty {
       Text("“\(listener.liveTranscript)”").font(.footnote).foregroundStyle(.secondary)
+    }
+  }
+}
+
+private struct PunchSiteField: View {
+  var onSet: (String) -> Void
+  @State private var site = ""
+  var body: some View {
+    HStack {
+      TextField("Site / property", text: $site)
+        .textFieldStyle(.roundedBorder)
+      Button("Set site") { onSet(site); site = "" }
+        .disabled(site.trimmingCharacters(in: .whitespaces).isEmpty)
     }
   }
 }

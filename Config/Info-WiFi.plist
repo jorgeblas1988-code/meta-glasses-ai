@@ -56,6 +56,8 @@
 	<array>
 		<string>_bonjour._tcp</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>The camera reads a QR code to import your Send to JB link settings.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>The glasses' microphone listens for your wake word and your question.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

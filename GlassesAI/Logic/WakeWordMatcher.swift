@@ -8,6 +8,8 @@ import Foundation
 ///  * words may be split or merged ("hey glasses" vs "heyglasses")
 ///  * small spelling differences are accepted (edit distance 1 for 5-7 letters, 2 for 8+)
 ///  * a leading "hay" is treated as "hey"
+///  * letter initialisms are matched against spoken letter names ("Hey JB" = "hey jay bee")
+///    and common confusions of the same length ("hey JV", "a JB")
 public struct WakeWordMatcher: Sendable {
   public struct Match: Equatable, Sendable {
     /// The words spoken after the wake phrase (original spelling), joined with spaces.
@@ -19,11 +21,14 @@ public struct WakeWordMatcher: Sendable {
   public let phrase: String
   private let phraseWords: [String]
   private let phraseJoined: String
+  private let phraseStartsWithHey: Bool
 
   public init(phrase: String) {
     self.phrase = phrase
-    let words = Self.words(in: phrase).map { Self.normalize($0) }.filter { !$0.isEmpty }
-    self.phraseWords = Self.fixHey(words)
+    let raw = Self.words(in: phrase)
+    let normalized = raw.map { Self.normalize($0) }.filter { !$0.isEmpty }
+    self.phraseStartsWithHey = normalized.first == "hey" || normalized.first == "hay" || normalized.first == "hei"
+    self.phraseWords = Self.preparedTokens(raw, allowHeyAliases: false).map(\.text)
     self.phraseJoined = self.phraseWords.joined()
   }
 
@@ -33,31 +38,39 @@ public struct WakeWordMatcher: Sendable {
   public func lastMatch(in transcript: String) -> Match? {
     guard isValid else { return nil }
     let raw = Self.words(in: transcript)
-    let norm = Self.fixHey(raw.map { Self.normalize($0) })
-    guard !norm.isEmpty else { return nil }
+    let tokens = Self.preparedTokens(raw, allowHeyAliases: phraseStartsWithHey)
+    guard !tokens.isEmpty else { return nil }
 
-    var best: (start: Int, end: Int)?
+    var bestEnd: Int?
     var i = 0
-    while i < norm.count {
-      var found: (end: Int, dist: Int)?
-      let maxSpan = phraseWords.count + 1
-      for span in 1...maxSpan where i + span <= norm.count {
-        let joined = norm[i..<(i + span)].joined()
-        if joined.isEmpty { continue }
-        let dist = Self.levenshtein(joined, phraseJoined)
-        if dist <= Self.allowedDistance(for: phraseJoined.count) {
-          if found == nil || dist < found!.dist { found = (i + span, dist) }
+    while i < tokens.count {
+      let maxSpan = phraseWords.count + 2
+      for span in 1...maxSpan where i + span <= tokens.count {
+        let window = tokens[i..<(i + span)].map(\.text)
+        if Self.tokensMatch(window, phrase: phraseWords, phraseJoined: phraseJoined) {
+          bestEnd = tokens[i + span - 1].rawEnd
+          break
         }
       }
-      if let f = found { best = (i, f.end) }
       i += 1
     }
-    guard let b = best else { return nil }
-    let remainder = raw[b.end...].joined(separator: " ")
-    return Match(remainder: remainder.trimmingCharacters(in: .whitespacesAndNewlines), wordIndexAfter: b.end)
+    guard let rawEnd = bestEnd else { return nil }
+    let remainder = raw[rawEnd...].joined(separator: " ")
+    return Match(remainder: remainder.trimmingCharacters(in: .whitespacesAndNewlines), wordIndexAfter: rawEnd)
+  }
+
+  /// If the transcript contains the wake phrase, returns the words after it; otherwise
+  /// returns the original transcript unchanged.
+  public func strippingPrefix(_ transcript: String) -> String {
+    lastMatch(in: transcript)?.remainder ?? transcript.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   // MARK: - Helpers (internal for tests)
+
+  struct PreparedToken {
+    var text: String
+    var rawEnd: Int
+  }
 
   static func words(in text: String) -> [String] {
     text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
@@ -68,9 +81,100 @@ public struct WakeWordMatcher: Sendable {
     return String(folded.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
   }
 
-  static func fixHey(_ words: [String]) -> [String] {
-    guard let first = words.first, first == "hay" || first == "hei" else { return words }
-    return ["hey"] + words.dropFirst()
+  static let heyAliases: Set<String> = ["hey", "hay", "hei", "a", "ay", "eh"]
+
+  /// Spoken English letter names (and a few STT spellings) used to collapse "jay bee" → "jb".
+  static let letterNames: [String: Character] = [
+    "ay": "a",
+    "bee": "b",
+    "cee": "c", "see": "c", "sea": "c",
+    "dee": "d",
+    "ee": "e",
+    "ef": "f", "eff": "f",
+    "gee": "g", "jee": "g",
+    "aitch": "h", "haitch": "h",
+    "eye": "i", "aye": "i",
+    "jay": "j",
+    "kay": "k",
+    "el": "l", "ell": "l",
+    "em": "m", "emm": "m",
+    "en": "n", "enn": "n",
+    "oh": "o", "owe": "o",
+    "pee": "p", "pea": "p",
+    "cue": "q", "queue": "q",
+    "are": "r", "ar": "r",
+    "ess": "s", "es": "s",
+    "tee": "t", "tea": "t",
+    "you": "u", "yu": "u",
+    "vee": "v",
+    "ex": "x", "eks": "x",
+    "why": "y", "wye": "y",
+    "zee": "z", "zed": "z",
+  ]
+
+  static func preparedTokens(_ rawWords: [String], allowHeyAliases: Bool) -> [PreparedToken] {
+    var items: [PreparedToken] = []
+    for (i, w) in rawWords.enumerated() {
+      let n = normalize(w)
+      if !n.isEmpty { items.append(PreparedToken(text: n, rawEnd: i + 1)) }
+    }
+    if let first = items.first {
+      if allowHeyAliases, heyAliases.contains(first.text) {
+        items[0].text = "hey"
+      } else if first.text == "hay" || first.text == "hei" {
+        items[0].text = "hey"
+      }
+    }
+    return collapseSpokenLetters(items)
+  }
+
+  /// Merges a run of spoken letter names and single-letter tokens into one initialism ("jay" "bee" → "jb").
+  static func collapseSpokenLetters(_ items: [PreparedToken]) -> [PreparedToken] {
+    var out: [PreparedToken] = []
+    var run = ""
+    var runEnd = 0
+    func flush() {
+      if !run.isEmpty {
+        out.append(PreparedToken(text: run, rawEnd: runEnd))
+        run = ""
+      }
+    }
+    for item in items {
+      if item.text.count == 1, let ch = item.text.first, ch.isLetter {
+        run.append(ch)
+        runEnd = item.rawEnd
+      } else if let ch = letterNames[item.text] {
+        run.append(ch)
+        runEnd = item.rawEnd
+      } else {
+        flush()
+        out.append(item)
+      }
+    }
+    flush()
+    return out
+  }
+
+  static func tokensMatch(_ window: [String], phrase: [String], phraseJoined: String) -> Bool {
+    let windowJoined = window.joined()
+    if windowJoined == phraseJoined { return true }
+
+    if window.count == phrase.count {
+      let pairsMatch = zip(window, phrase).allSatisfy { w, p in
+        if w == p { return true }
+        if p.count <= 3, w.count == p.count, levenshtein(w, p) == 1 { return true }
+        return levenshtein(w, p) <= allowedDistance(for: max(w.count, p.count))
+      }
+      if pairsMatch { return true }
+    }
+
+    let dist = levenshtein(windowJoined, phraseJoined)
+    if dist == 0 { return true }
+    // Short initialism phrases ("heyjb") must stay the same length so "a job" does not match "Hey JB".
+    if phraseJoined.count <= 6 {
+      return windowJoined.count == phraseJoined.count && dist <= 1
+    }
+    return dist <= allowedDistance(for: phraseJoined.count)
   }
 
   static func allowedDistance(for length: Int) -> Int {

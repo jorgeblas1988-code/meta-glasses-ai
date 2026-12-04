@@ -4,7 +4,9 @@ import Foundation
 public enum PunchVoiceCommand: Equatable, Sendable {
   case start(title: String?)
   case stop
+  case done
   case undoLast
+  case setSite(String)
   case setController(String)
   case item(String)
 }
@@ -34,6 +36,23 @@ public enum PunchCommandParser {
     "that's all",
     "thats all",
     "that is all",
+  ]
+
+  public static let donePhrases = [
+    "done",
+    "i'm done",
+    "im done",
+    "i am done",
+    "that's done",
+    "thats done",
+    "we're done",
+    "we are done",
+    "send to jb",
+    "send it to jb",
+    "send punch list",
+    "send the punch list",
+    "send it",
+    "done send",
   ]
 
   public static let undoPhrases = [
@@ -66,9 +85,11 @@ public enum PunchCommandParser {
       return .start(title: title)
     }
     if matchesWhole(folded, anyOf: stopPhrases) { return .stop }
+    if matchesWhole(folded, anyOf: donePhrases) { return .done }
     if matchesWhole(folded, anyOf: undoPhrases) { return .undoLast }
+    if let site = siteName(in: core, folded: folded) { return .setSite(site) }
     if let name = controllerOnlyName(in: core, folded: folded) { return .setController(name) }
-    return .item(trimmed)
+    return .item(core.isEmpty ? trimmed : core)
   }
 
   /// True if `transcript` contains a start-punch-list phrase (used while still in wake-word mode).
@@ -81,7 +102,12 @@ public enum PunchCommandParser {
 
   static func stripLeadingFillers(_ text: String) -> String {
     var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    let fillers = ["hey glasses", "ok glasses", "okay glasses", "ok", "okay", "please", "alright", "all right"]
+    let fillers = [
+      "hey glasses", "ok glasses", "okay glasses",
+      "add an issue", "add a issue", "add issue", "add a note", "add note", "add an item", "add a item", "add item",
+      "new issue", "new item", "log issue", "log a note",
+      "ok", "okay", "please", "alright", "all right",
+    ]
     var changed = true
     while changed {
       changed = false
@@ -114,6 +140,30 @@ public enum PunchCommandParser {
     for p in phrases.sorted(by: { $0.count > $1.count }) {
       if folded == p { return "" }
       if folded.hasPrefix(p + " ") { return String(folded.dropFirst(p.count + 1)) }
+    }
+    return nil
+  }
+
+  /// "site Costco Murrieta" / "set property Park Place".
+  static func siteName(in original: String, folded: String) -> String? {
+    let prefixes = [
+      "set the site to ", "set site to ", "set the property to ", "set property to ",
+      "this site is ", "the site is ", "site is ", "property is ",
+      "set the site ", "set site ", "set the property ", "set property ",
+      "site name ", "property name ",
+      "property ", "site ",
+    ]
+    for p in prefixes {
+      if folded == p.trimmingCharacters(in: .whitespaces) { return nil }
+      if folded.hasPrefix(p) {
+        let foldedName = String(folded.dropFirst(p.count)).trimmingCharacters(in: .whitespaces)
+        guard let cleaned = PunchItem.cleanTag(foldedName) else { return nil }
+        let orig = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = orig.range(of: foldedName, options: [.caseInsensitive, .diacriticInsensitive]) {
+          return PunchItem.cleanTag(String(orig[range.lowerBound...])) ?? cleaned
+        }
+        return cleaned
+      }
     }
     return nil
   }
