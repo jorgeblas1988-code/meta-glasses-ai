@@ -159,10 +159,13 @@ public struct WakeWordMatcher: Sendable {
     let windowJoined = window.joined()
     if windowJoined == phraseJoined { return true }
 
+    let initialismPhrase = phrase.count >= 2 && phrase[0] == "hey" && (2...3).contains(phrase[phrase.count - 1].count)
+
     if window.count == phrase.count {
       let pairsMatch = zip(window, phrase).allSatisfy { w, p in
         if w == p { return true }
-        if p.count <= 3, w.count == p.count, levenshtein(w, p) == 1 { return true }
+        // Only allow a one-letter typo on the initialism itself ("jb" vs "jv"), not on ordinary short words ("go" vs "no").
+        if initialismPhrase, p.count <= 3, w.count == p.count, levenshtein(w, p) == 1 { return true }
         return levenshtein(w, p) <= allowedDistance(for: max(w.count, p.count))
       }
       if pairsMatch { return true }
@@ -170,8 +173,8 @@ public struct WakeWordMatcher: Sendable {
 
     let dist = levenshtein(windowJoined, phraseJoined)
     if dist == 0 { return true }
-    // Short initialism phrases ("heyjb") must stay the same length so "a job" does not match "Hey JB".
-    if phraseJoined.count <= 6 {
+    // "heyjb" vs "heyjv" is OK; "okgo" vs "okno" is not; "heyjob" vs "heyjb" differs in length.
+    if initialismPhrase, phraseJoined.count <= 8 {
       return windowJoined.count == phraseJoined.count && dist <= 1
     }
     return dist <= allowedDistance(for: phraseJoined.count)
