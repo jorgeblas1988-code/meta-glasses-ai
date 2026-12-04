@@ -57,7 +57,11 @@ struct SettingsView: View {
           Text("When this is on (the default), both Q&A and punch-list listening only act on utterances that start with the phrase — for example “Hey JB, what’s leaking?” or “Hey JB, add issue station 3 leaking.” Typed notes do not need it. Matching is fuzzy, so “hey jay bee”, “hey JV” and “a JB” still count. Turn it off to act on every utterance.")
             .font(.footnote).foregroundStyle(.secondary)
           Picker("Language", selection: $localeID) {
-            ForEach(["en-US", "en-GB", "es-US", "es-MX", "es-ES", "fr-FR", "de-DE", "pt-BR", "it-IT"], id: \.self) { Text($0).tag($0) }
+            ForEach(ListeningLanguage.options, id: \.id) { Text($0.label).tag($0.id) }
+          }
+          if ListeningLanguage.isBilingual(localeID) {
+            Text("Listens in English and Spanish at the same time (two recognizers) and answers in the language you spoke. If your iPhone can't run both, it falls back to English and says so on the main screen.")
+              .font(.footnote).foregroundStyle(.secondary)
           }
           VStack(alignment: .leading) {
             Text("End of question after \(silenceTimeout, specifier: "%.1f") s of silence")

@@ -35,9 +35,11 @@ enum Defaults {
   static let systemPrompt = """
     You are a voice assistant living in the user's smart glasses. If an image is attached, it is \
     what the user is looking at right now through the glasses camera. Answer out loud in one to \
-    three short, natural sentences. No markdown, no lists, no emojis. If the image is unclear, say so briefly.
+    three short, natural sentences. No markdown, no lists, no emojis. If the image is unclear, say so briefly. \
+    Answer in the same language the user spoke (English or Spanish).
     """
-  static let localeID = "en-US"
+  /// "English + Spanish": listens for both at once. Single languages are still in the picker.
+  static let localeID = ListeningLanguage.bilingualID
   static let silenceTimeout = 1.8
   static let includePhoto = true
   static let imageDetail = "auto"
@@ -71,6 +73,17 @@ enum Defaults {
       d[p.reasoningKey] = p.defaultReasoningEffort
     }
     UserDefaults.standard.register(defaults: d)
+    migrateLanguageDefault()
+  }
+
+  /// v1.1.3: the default Language became "English + Spanish". Installs that still have the old
+  /// default ("en-US") stored move over once; any other choice is left alone.
+  private static func migrateLanguageDefault() {
+    let ud = UserDefaults.standard
+    let flag = "migratedBilingualDefault113"
+    guard !ud.bool(forKey: flag) else { return }
+    if ud.string(forKey: Keys.localeID) == "en-US" { ud.removeObject(forKey: Keys.localeID) }
+    ud.set(true, forKey: flag)
   }
 }
 

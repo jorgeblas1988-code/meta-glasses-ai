@@ -13,6 +13,9 @@ public enum PunchFieldParser {
     - station: the station / valve number if they said one (e.g. "12", "7A"). Null if none was said.
     - description: one short sentence of the problem only. Do not repeat the words "controller" or "station" unless needed. No markdown.
     If the photo shows a relevant detail they did not mention, add it briefly to the description.
+    The spoken note may be in English or Spanish ("controlador" = controller, "estación" = station). \
+    ALWAYS write the description in clear, professional English, translating Spanish if needed. \
+    Keep controller names, station numbers, site names and numbers exactly as spoken.
     """
 
   /// Parse the model output. Accepts a raw JSON object, optional ``` fences, and snake_case keys.
@@ -70,13 +73,13 @@ public enum PunchFieldParser {
 
   public static func controllerName(from text: String) -> String? {
     // "controller A", "controller C3", "controller Park Place B4" — stop at a station mention or comma-clause end.
-    let pattern = #"(?i)\bcontrollers?\s+(?:is\s+|to\s+)?([A-Za-z0-9][A-Za-z0-9 ./\-]{0,40}?)(?=\s*,|\s*;|\s+stations?\b|\s+sta(?:tion)?\.?\b|\s+and\b|$)"#
+    let pattern = #"(?i)\b(?:controllers?|controlador(?:es)?)\s+(?:is\s+|to\s+|es\s+)?([A-Za-z0-9][A-Za-z0-9 ./\-]{0,40}?)(?=\s*,|\s*;|\s+stations?\b|\s+estaci[oó]n(?:es)?\b|\s+sta(?:tion)?\.?\b|\s+and\b|\s+y\b|$)"#
     guard let match = firstGroup(pattern, in: text) else { return nil }
     return PunchItem.cleanTag(trimTrailingFillers(match))
   }
 
   public static func stationNumber(from text: String) -> String? {
-    let pattern = #"(?i)\b(?:stations?|sta\.?)\s*([0-9]+[A-Za-z]?|[0-9]+\s*-\s*[0-9]+)"#
+    let pattern = #"(?i)\b(?:stations?|estaci[oó]n(?:es)?|sta\.?)\s*([0-9]+[A-Za-z]?|[0-9]+\s*-\s*[0-9]+)"#
     guard let match = firstGroup(pattern, in: text) else { return nil }
     return PunchItem.cleanTag(match.replacingOccurrences(of: " ", with: ""))
   }
@@ -84,8 +87,8 @@ public enum PunchFieldParser {
   static func stripTags(from text: String) -> String {
     var s = text
     let patterns = [
-      #"(?i)\bcontrollers?\s+(?:is\s+|to\s+)?[A-Za-z0-9][A-Za-z0-9 ./\-]{0,40}?(?=\s*,|\s*;|\s+stations?\b|\s+sta(?:tion)?\.?\b|\s+and\b|$)"#,
-      #"(?i)\b(?:stations?|sta\.?)\s*[0-9]+[A-Za-z]?([0-9-]*[0-9A-Za-z]?)"#,
+      #"(?i)\b(?:controllers?|controlador(?:es)?)\s+(?:is\s+|to\s+|es\s+)?[A-Za-z0-9][A-Za-z0-9 ./\-]{0,40}?(?=\s*,|\s*;|\s+stations?\b|\s+estaci[oó]n(?:es)?\b|\s+sta(?:tion)?\.?\b|\s+and\b|\s+y\b|$)"#,
+      #"(?i)\b(?:stations?|estaci[oó]n(?:es)?|sta\.?)\s*[0-9]+[A-Za-z]?([0-9-]*[0-9A-Za-z]?)"#,
     ]
     for p in patterns {
       if let re = try? NSRegularExpression(pattern: p) {

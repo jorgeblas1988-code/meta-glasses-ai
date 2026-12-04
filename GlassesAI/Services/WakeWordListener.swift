@@ -9,6 +9,11 @@ import Speech
 /// ends after `silenceTimeout` seconds without the transcript changing.
 ///
 /// SFSpeechRecognizer tasks die after ~1 minute, so the task is silently restarted while idle.
+///
+/// English + Spanish mode runs TWO recognizers (en-US and es-MX) fed from the same audio tap. The wake
+/// phrase can fire from either; for each question one transcript is chosen with `TranscriptPicker`
+/// (language agreement via NLLanguageRecognizer, then confidence, then length). If the second recognizer
+/// cannot start (iOS limits concurrent recognizers), the listener keeps the working one and reports it.
 @MainActor
 final class WakeWordListener: ObservableObject {
   enum Phase: Equatable { case stopped, listening, awake, handoff }
@@ -42,24 +47,46 @@ final class WakeWordListener: ObservableObject {
   @Published private(set) var liveTranscript = ""
   @Published private(set) var routeSummary = ""
   @Published private(set) var usingOnDevice = false
+  /// e.g. "English on-device, Spanish on-device" — which recognizers are running and where.
+  @Published private(set) var recognizerSummary = ""
 
   var onWake: (() -> Void)?
   var onWakeCancelled: (() -> Void)?
   var onQuestion: ((String) -> Void)?
   var onProblem: ((String) -> Void)?
+  /// Shown in the status line, e.g. when the Spanish recognizer could not start. nil clears it.
+  var onNotice: ((String?) -> Void)?
 
-  // Audio-thread-safe handoff of buffers to whichever request is current.
+  // Audio-thread-safe handoff of buffers to whichever requests are current (one per recognizer).
   private final class RequestBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    func set(_ r: SFSpeechAudioBufferRecognitionRequest?) { lock.lock(); request = r; lock.unlock() }
-    func append(_ b: AVAudioPCMBuffer) { lock.lock(); let r = request; lock.unlock(); r?.append(b) }
+    private var requests: [SFSpeechAudioBufferRecognitionRequest] = []
+    func set(_ r: [SFSpeechAudioBufferRecognitionRequest]) { lock.lock(); requests = r; lock.unlock() }
+    func append(_ b: AVAudioPCMBuffer) { lock.lock(); let rs = requests; lock.unlock(); for r in rs { r.append(b) } }
+  }
+
+  /// One recognizer (one language) and the latest thing it heard.
+  private final class Slot {
+    let localeID: String
+    let recognizer: SFSpeechRecognizer
+    let onDevice: Bool
+    var task: SFSpeechRecognitionTask?
+    var text = ""
+    var confidence = 0.0
+    var startedAt = Date()
+    var ended = false
+    var quickFailures = 0
+    var disabled = false
+    init(localeID: String, recognizer: SFSpeechRecognizer, onDevice: Bool) {
+      self.localeID = localeID; self.recognizer = recognizer; self.onDevice = onDevice
+    }
+    var languageCode: String { ListeningLanguage.languageCode(of: localeID) }
   }
 
   private let engine = AVAudioEngine()
   private let box = RequestBox()
-  private var recognizer: SFSpeechRecognizer?
-  private var task: SFSpeechRecognitionTask?
+  private var slots: [Slot] = []
+  private var restartPending = false
   private var matcher = WakeWordMatcher(phrase: "")
   private var config: Config?
   private var generation = 0
@@ -93,8 +120,21 @@ final class WakeWordListener: ObservableObject {
     if config.requireWakePhrase {
       guard m.isValid else { throw ListenerError.invalidWakePhrase }
     }
-    guard let rec = SFSpeechRecognizer(locale: Locale(identifier: config.localeID)), rec.isAvailable else {
-      throw ListenerError.recognizerUnavailable(config.localeID)
+
+    // One recognizer per language. In English + Spanish mode the first that works is the primary;
+    // if the other one isn't available we carry on with the primary alone and say so.
+    let ids = ListeningLanguage.localeIDs(for: config.localeID)
+    var built: [Slot] = []
+    var unavailable: [String] = []
+    for id in ids {
+      if let rec = SFSpeechRecognizer(locale: Locale(identifier: id)), rec.isAvailable {
+        built.append(Slot(localeID: id, recognizer: rec, onDevice: rec.supportsOnDeviceRecognition && config.requireOnDevice))
+      } else {
+        unavailable.append(id)
+      }
+    }
+    guard !built.isEmpty else {
+      throw ListenerError.recognizerUnavailable(ids.map { ListeningLanguage.languageName($0) }.joined(separator: " / "))
     }
 
     let snap = try AudioRoute.configure(allowPhoneFallback: config.allowPhoneFallback)
@@ -102,8 +142,14 @@ final class WakeWordListener: ObservableObject {
 
     self.config = config
     self.matcher = m
-    self.recognizer = rec
-    usingOnDevice = rec.supportsOnDeviceRecognition && config.requireOnDevice
+    self.slots = built
+    recentErrors = []
+    updateSummary()
+    if let missing = unavailable.first, let kept = built.first {
+      onNotice?(ListeningLanguage.fallbackNotice(dropped: missing, kept: kept.localeID))
+    } else {
+      onNotice?(nil)
+    }
 
     let input = engine.inputNode
     let format = input.outputFormat(forBus: 0)
@@ -121,11 +167,21 @@ final class WakeWordListener: ObservableObject {
     observeAudioNotifications()
   }
 
+  private var activeSlots: [Slot] { slots.filter { !$0.disabled } }
+
+  private func updateSummary() {
+    let act = activeSlots
+    usingOnDevice = !act.isEmpty && act.allSatisfy { $0.onDevice }
+    recognizerSummary = act
+      .map { "\(ListeningLanguage.languageName($0.localeID)) \($0.onDevice ? "on-device" : "server")" }
+      .joined(separator: ", ")
+  }
+
   func stop() {
     monitor?.cancel(); monitor = nil
     generation += 1
-    task?.cancel(); task = nil
-    box.set(nil)
+    cancelTasks()
+    box.set([])
     if engine.isRunning { engine.stop() }
     engine.inputNode.removeTap(onBus: 0)
     observers.forEach { NotificationCenter.default.removeObserver($0) }
@@ -133,6 +189,11 @@ final class WakeWordListener: ObservableObject {
     phase = .stopped
     liveTranscript = ""
     currentQuestion = ""
+    restartPending = false
+  }
+
+  private func cancelTasks() {
+    for slot in slots { slot.task?.cancel(); slot.task = nil }
   }
 
   /// Switch between wake-word and continuous-utterance (punch list) listening without tearing down the engine.
@@ -162,34 +223,53 @@ final class WakeWordListener: ObservableObject {
   }
 
   private func beginRecognitionTask() {
-    guard let rec = recognizer, let cfg = config else { return }
-    task?.cancel()
+    guard let cfg = config else { return }
+    cancelTasks()
     generation += 1
     let gen = generation
+    restartPending = false
 
-    let req = SFSpeechAudioBufferRecognitionRequest()
-    req.shouldReportPartialResults = true
-    req.taskHint = .dictation
-    req.addsPunctuation = false
+    var requests: [SFSpeechAudioBufferRecognitionRequest] = []
+    for (index, slot) in slots.enumerated() where !slot.disabled {
+      let req = SFSpeechAudioBufferRecognitionRequest()
+      req.shouldReportPartialResults = true
+      req.taskHint = .dictation
+      req.addsPunctuation = false
+      req.contextualStrings = contextualStrings(for: slot, config: cfg)
+      // Prefer on-device per language when that language supports it; otherwise Apple's server.
+      if cfg.requireOnDevice && slot.recognizer.supportsOnDeviceRecognition {
+        req.requiresOnDeviceRecognition = true
+      }
+      slot.text = ""
+      slot.confidence = 0
+      slot.ended = false
+      slot.startedAt = Date()
+      requests.append(req)
+      slot.task = slot.recognizer.recognitionTask(with: req) { [weak self] result, error in
+        let text = result?.bestTranscription.formattedString
+        let segments = result?.bestTranscription.segments ?? []
+        let confidence = segments.isEmpty ? 0 : Double(segments.map(\.confidence).reduce(0, +)) / Double(segments.count)
+        let isFinal = result?.isFinal ?? false
+        let failed = error != nil
+        Task { @MainActor [weak self] in
+          self?.handleRecognition(slot: index, text: text, confidence: confidence, isFinal: isFinal, failed: failed, generation: gen)
+        }
+      }
+    }
+    box.set(requests)
+    taskStartedAt = Date()
+  }
+
+  private func contextualStrings(for slot: Slot, config cfg: Config) -> [String] {
     var context = [cfg.wakePhrase, "hey jay bee", "hey JV", "hey J B", "JB", "jay bee"] + cfg.startPhrases
     if cfg.mode == .utterance {
       context += ["controller", "station", "undo", "delete last", "stop punch list", "add issue"]
     }
-    req.contextualStrings = context.filter { !$0.isEmpty }
-    if cfg.requireOnDevice && rec.supportsOnDeviceRecognition {
-      req.requiresOnDeviceRecognition = true
+    if slot.languageCode == "es" {
+      context += ["oye JB", "ey JB", "hey JB", "jota be", "agregar problema", "añadir problema", "nuevo problema",
+                  "listo", "terminado", "cancelar", "deshacer", "controlador", "estación", "dile a JB"]
     }
-    box.set(req)
-    taskStartedAt = Date()
-
-    task = rec.recognitionTask(with: req) { [weak self] result, error in
-      let text = result?.bestTranscription.formattedString
-      let isFinal = result?.isFinal ?? false
-      let failed = error != nil
-      Task { @MainActor [weak self] in
-        self?.handleRecognition(text: text, isFinal: isFinal, failed: failed, generation: gen)
-      }
-    }
+    return context.filter { !$0.isEmpty }
   }
 
   private func restartTaskIfNeeded() {
@@ -198,70 +278,122 @@ final class WakeWordListener: ObservableObject {
     beginRecognitionTask()
   }
 
-  private func handleRecognition(text: String?, isFinal: Bool, failed: Bool, generation gen: Int) {
-    guard gen == generation, phase != .stopped, phase != .handoff else { return }
+  private func handleRecognition(slot index: Int, text: String?, confidence: Double, isFinal: Bool, failed: Bool, generation gen: Int) {
+    guard gen == generation, phase != .stopped, phase != .handoff, slots.indices.contains(index) else { return }
+    let slot = slots[index]
+    guard !slot.disabled else { return }
 
     if let text, !text.isEmpty {
-      if text != liveTranscript { lastChange = Date() }
-      liveTranscript = text
-      process(transcript: text)
+      slot.text = text
+      slot.confidence = confidence
+      slot.quickFailures = 0
+      refreshTranscript()
     }
 
-    if isFinal || failed {
-      if phase == .awake {
-        // Recogniser ended on its own: use what we have, if anything.
-        if !currentQuestion.isEmpty { finishQuestion() } else { cancelAwake() }
+    guard isFinal || failed else { return }
+    slot.ended = true
+
+    // A recognizer that dies right away without hearing anything is probably not allowed to run
+    // (iOS limits concurrent recognizers) — after two quick failures drop it for this session.
+    if failed, slot.text.isEmpty, Date().timeIntervalSince(slot.startedAt) < 1.5 {
+      slot.quickFailures += 1
+      if slot.quickFailures >= 2, activeSlots.count > 1 {
+        dropSlot(slot)
+        if phase == .listening { scheduleRestart() }
         return
       }
-      if failed {
-        let now = Date()
-        recentErrors = recentErrors.filter { now.timeIntervalSince($0) < 10 } + [now]
-        if recentErrors.count > 6 {
-          onProblem?("Speech recognition keeps failing. Check the Speech Recognition permission and try again.")
-          return
-        }
+    }
+
+    let stillRunning = activeSlots.contains { !$0.ended }
+    if phase == .awake {
+      // Wait for the other recognizer too; once every recognizer has ended, use what we have.
+      if !stillRunning {
+        if !currentQuestion.isEmpty { finishQuestion() } else { cancelAwake() }
       }
-      // Normal ~1 minute rollover or "no speech detected": start a fresh task.
-      Task { @MainActor in
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        self.restartTaskIfNeeded()
+      return
+    }
+    if failed {
+      let now = Date()
+      recentErrors = recentErrors.filter { now.timeIntervalSince($0) < 10 } + [now]
+      if recentErrors.count > 6 * max(1, activeSlots.count) {
+        onProblem?("Speech recognition keeps failing. Check the Speech Recognition permission and try again.")
+        return
       }
+    }
+    // Normal ~1 minute rollover or "no speech detected": start fresh tasks (for all recognizers together).
+    scheduleRestart()
+  }
+
+  private func scheduleRestart() {
+    guard !restartPending else { return }
+    restartPending = true
+    Task { @MainActor in
+      try? await Task.sleep(nanoseconds: 300_000_000)
+      self.restartPending = false
+      self.restartTaskIfNeeded()
     }
   }
 
-  private func process(transcript: String) {
+  private func dropSlot(_ slot: Slot) {
+    slot.disabled = true
+    slot.task?.cancel(); slot.task = nil
+    updateSummary()
+    if let kept = activeSlots.first {
+      onNotice?(ListeningLanguage.fallbackNotice(dropped: slot.localeID, kept: kept.localeID))
+    }
+  }
+
+  /// Rebuilds `liveTranscript` and feeds the wake/question logic from every recognizer's latest text.
+  private func refreshTranscript() {
+    let candidates = activeSlots.map { TranscriptCandidate(localeID: $0.localeID, text: $0.text, confidence: $0.confidence) }
+    guard let chosen = pickTranscript(candidates) else { return }
+    if chosen.text != liveTranscript { lastChange = Date() }
+    liveTranscript = chosen.text
+    process(candidates: candidates)
+  }
+
+  private func pickTranscript(_ candidates: [TranscriptCandidate]) -> TranscriptCandidate? {
+    let constrained = config.map { ListeningLanguage.isBilingual($0.localeID) } ?? false
+    return TranscriptPicker.pick(candidates) { LanguageDetector.detect($0, constrainedToEnglishSpanish: constrained) }
+  }
+
+  private func process(candidates: [TranscriptCandidate]) {
     guard let cfg = config else { return }
 
+    /// The wake phrase counts if it was heard by ANY recognizer; the question is then the best
+    /// remainder among the recognizers that heard it.
+    func wakeRemainder() -> (matched: Bool, text: String) {
+      let matchedCands: [TranscriptCandidate] = candidates.compactMap { c in
+        guard let m = matcher.lastMatch(in: c.text) else { return nil }
+        return TranscriptCandidate(localeID: c.localeID, text: m.remainder, confidence: c.confidence)
+      }
+      guard !matchedCands.isEmpty else { return (false, "") }
+      return (true, pickTranscript(matchedCands)?.text ?? "")
+    }
+    func wholeText() -> String {
+      (pickTranscript(candidates)?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     if cfg.mode == .utterance && !cfg.requireWakePhrase {
-      let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+      let text = wholeText()
       guard !text.isEmpty else { return }
       applyCapture(text: text, announceWake: true)
       return
     }
 
-    if cfg.requireWakePhrase, let m = matcher.lastMatch(in: transcript) {
-      applyCapture(text: m.remainder, announceWake: true)
+    if cfg.requireWakePhrase {
+      let w = wakeRemainder()
+      if w.matched { applyCapture(text: w.text, announceWake: true) }
       return
     }
-    if !cfg.requireWakePhrase, cfg.mode == .wakeWord, let m = matcher.lastMatch(in: transcript) {
-      applyCapture(text: m.remainder, announceWake: true)
-      return
-    }
-    // When the wake phrase is not required, treat a finished Q&A utterance as a question.
-    if !cfg.requireWakePhrase, cfg.mode == .wakeWord {
-      let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    // Wake phrase not required, normal Q&A: a wake phrase (if said) is stripped, otherwise the whole utterance is the question.
+    if cfg.mode == .wakeWord {
+      let w = wakeRemainder()
+      if w.matched { applyCapture(text: w.text, announceWake: true); return }
+      let text = wholeText()
       guard !text.isEmpty else { return }
       applyCapture(text: text, announceWake: true)
-      return
-    }
-    if cfg.requireWakePhrase { return }
-    for phrase in cfg.startPhrases {
-      let sm = WakeWordMatcher(phrase: phrase)
-      guard sm.isValid, let m = sm.lastMatch(in: transcript) else { continue }
-      // Pass the command itself so the coordinator can classify "start punch list …".
-      let command = m.remainder.isEmpty ? phrase : "\(phrase) \(m.remainder)"
-      applyCapture(text: command, announceWake: true)
-      return
     }
   }
 
@@ -352,7 +484,7 @@ final class WakeWordListener: ObservableObject {
   private func handleInterruption(_ type: AVAudioSession.InterruptionType) {
     switch type {
     case .began:
-      task?.cancel()
+      cancelTasks()
       if engine.isRunning { engine.pause() }
     case .ended:
       // The assistant coordinator resumes listening after it has saved any in-progress

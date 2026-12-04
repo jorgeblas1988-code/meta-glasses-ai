@@ -7,9 +7,10 @@ import Foundation
 ///  * case, punctuation and accents are ignored
 ///  * words may be split or merged ("hey glasses" vs "heyglasses")
 ///  * small spelling differences are accepted (edit distance 1 for 5-7 letters, 2 for 8+)
-///  * a leading "hay" is treated as "hey"
+///  * a leading "hay" is treated as "hey"; Spanish openers ("oye", "ey") count as "hey" anywhere
 ///  * letter initialisms are matched against spoken letter names ("Hey JB" = "hey jay bee")
 ///    and common confusions of the same length ("hey JV", "a JB")
+///  * Spanish letter names also collapse ("jota be", "yei bi") so "ey jota be" / "oye JB" wake it too
 public struct WakeWordMatcher: Sendable {
   public struct Match: Equatable, Sendable {
     /// The words spoken after the wake phrase (original spelling), joined with spaces.
@@ -77,11 +78,14 @@ public struct WakeWordMatcher: Sendable {
   }
 
   static func normalize(_ word: String) -> String {
-    let folded = word.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+    let folded = word.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
     return String(folded.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
   }
 
-  static let heyAliases: Set<String> = ["hey", "hay", "hei", "a", "ay", "eh"]
+  static let heyAliases: Set<String> = ["hey", "hay", "hei", "a", "ay", "eh", "oye", "ey", "ei"]
+
+  /// Spanish openers that are safe to read as "hey" at any position (only used when the phrase starts with "hey").
+  static let spanishHeyAliases: Set<String> = ["oye", "ey", "ei"]
 
   /// Spoken English letter names (and a few STT spellings) used to collapse "jay bee" → "jb".
   static let letterNames: [String: Character] = [
@@ -110,6 +114,9 @@ public struct WakeWordMatcher: Sendable {
     "ex": "x", "eks": "x",
     "why": "y", "wye": "y",
     "zee": "z", "zed": "z",
+    // Spanish letter names and how English-trained recognisers spell them.
+    "jota": "j", "yei": "j", "yey": "j", "jei": "j", "yay": "j",
+    "be": "b", "bi": "b", "ve": "v",
   ]
 
   static func preparedTokens(_ rawWords: [String], allowHeyAliases: Bool) -> [PreparedToken] {
@@ -117,6 +124,9 @@ public struct WakeWordMatcher: Sendable {
     for (i, w) in rawWords.enumerated() {
       let n = normalize(w)
       if !n.isEmpty { items.append(PreparedToken(text: n, rawEnd: i + 1)) }
+    }
+    if allowHeyAliases {
+      for i in items.indices where spanishHeyAliases.contains(items[i].text) { items[i].text = "hey" }
     }
     if let first = items.first {
       if allowHeyAliases, heyAliases.contains(first.text) {

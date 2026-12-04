@@ -138,6 +138,14 @@ Apple's speech recognizer dies after about a minute; the app restarts it automat
   initialisms like “Hey JB” / “hey jay bee” / “hey JV”). With the setting on (default), both Q&A and punch-list listening
   only act on utterances that start with the wake phrase; typed notes do not need it. The mic is
   turned off while the AI thinks/speaks, so it never hears itself.
+- **English + Spanish (v1.1.3)**: Settings → Language → “English + Spanish” (the default) runs two recognizers (en-US and
+  es-MX) off the same mic tap. “Hey JB” can fire from either (also “oye JB”, “ey jota be”, “hey yei bi”). Per question the
+  app picks one transcript: the one whose detected language (NLLanguageRecognizer) matches its recognizer, then higher
+  confidence, then longer. If iOS won't run the second recognizer it keeps the first and says so in the status line. The
+  AI answers in the language you spoke and Grok TTS / the iPhone voice speak it in that language. Spanish commands:
+  “agregar/añadir/nuevo problema”, “listo/terminado/ya terminé”, “cancelar”, “deshacer/borrar el último”,
+  “dile/pregúntale/manda a JB”, and action words like “manda un correo”, “recuérdame”, “envía”. Punch-list items keep
+  the raw transcript and get an English description for app.nisshoca.com.
 - **Interruptions**: a phone call or Siri pauses listening, stops TTS, and keeps the punch list; in-progress notes are
   saved immediately. When the call ends, the app resumes and says “Back on, controller X”.
 - **Send to JB**: optional webhook + private GitHub inbox (`jorgeblas1988-code/glasses-ai-inbox` by default). Config
@@ -166,7 +174,7 @@ Verified (against Meta's official sources):
   `external-accessory` + `com.meta.ar.wearable` for the Classic path, Hotspot/wifi-info entitlements for the Wi-Fi path).
 - Pure logic (wake word matching, request/response JSON, text cleanup, history, punch-list commands, controller/station
   extraction, current-controller context, CSV/JSON/zip export, add/undo persistence, TTS chunking,
-  Hey JB matching, Send-to-JB config/intents/replies, site/done commands) has **48** passing unit tests (`swift test`).
+  Hey JB matching, Send-to-JB config/intents/replies, site/done commands) has **75** passing unit tests (`swift test`).
 - All Swift files parse (`swiftc -parse`) with Swift 6.1.
 
 **NOT verified (no Mac/iPhone/glasses here, Apple frameworks can't be compiled on Linux):**

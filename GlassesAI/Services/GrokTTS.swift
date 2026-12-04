@@ -48,9 +48,14 @@ enum GrokTTS {
     min(max(value, minSpeed), maxSpeed)
   }
 
+  /// xAI TTS wants a BCP-47 code from its supported list ("en", "es-MX", …) or "auto" — not "en-US".
   static func language(from localeID: String) -> String {
-    let t = localeID.trimmingCharacters(in: .whitespacesAndNewlines)
-    return t.isEmpty ? "en" : t
+    ReplyLanguage.grokCode(forLanguage: ListeningLanguage.languageCode(of: localeID), preferredLocaleID: localeID)
+  }
+
+  /// Language for a reply: the detected language code ("es") plus the user's regional preference.
+  static func language(forReplyLanguage code: String, preferredLocaleID: String) -> String {
+    ReplyLanguage.grokCode(forLanguage: code, preferredLocaleID: preferredLocaleID)
   }
 
   private static let session: URLSession = {

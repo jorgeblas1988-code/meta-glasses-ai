@@ -171,6 +171,7 @@ final class JBClient: ObservableObject {
       var d: [String: Any] = [
         "n": item.number,
         "description": item.description.isEmpty ? item.rawTranscript : item.description,
+        "rawTranscript": item.rawTranscript,
         "timestamp": iso.string(from: item.createdAt),
       ]
       if let c = item.controller { d["controller"] = c }

@@ -46,6 +46,8 @@ final class AssistantCoordinator: ObservableObject {
   @Published private(set) var lastAnswer = ""
   @Published private(set) var lastImage: UIImage?
   @Published private(set) var log: [LogEntry] = []
+  /// Shown after the status, e.g. "English only — Spanish recognizer couldn't start". nil when all is well.
+  @Published private(set) var listenerNotice: String?
 
   @Published private(set) var punchListActive = false
   @Published private(set) var currentList: PunchList?
@@ -68,6 +70,7 @@ final class AssistantCoordinator: ObservableObject {
   private var punchTimerTask: Task<Void, Never>?
   private var audioInterrupted = false
   private var audioObservers: [NSObjectProtocol] = []
+  private var lastQuestionLanguage: String?
 
   init(glasses: GlassesManager) {
     self.glasses = glasses
@@ -75,6 +78,11 @@ final class AssistantCoordinator: ObservableObject {
     listener.onWakeCancelled = { [weak self] in self?.wakeCancelled() }
     listener.onQuestion = { [weak self] q in self?.questionHeard(q) }
     listener.onProblem = { [weak self] msg in self?.fail(msg) }
+    listener.onNotice = { [weak self] msg in
+      guard let self else { return }
+      if msg != self.listenerNotice, let msg { self.note("ℹ️ \(msg)") }
+      self.listenerNotice = msg
+    }
     observeAudioSession()
     reloadLists()
     jb.startPollingIfNeeded()
@@ -82,6 +90,12 @@ final class AssistantCoordinator: ObservableObject {
   }
 
   var statusLabel: String {
+    let base = baseStatusLabel
+    if let n = listenerNotice, state == .listening || state == .heardWake { return "\(base) — \(n)" }
+    return base
+  }
+
+  private var baseStatusLabel: String {
     if punchListActive {
       switch state {
       case .listening: return "Punch list — listening"
@@ -254,9 +268,9 @@ final class AssistantCoordinator: ObservableObject {
       state = .listening
       if mode == .utterance {
         let hint = settings.requireWakePhrase ? " — say “\(settings.wakePhrase)”, then the note" : ""
-        note("Punch list listening\(hint) — \(listener.routeSummary)\(listener.usingOnDevice ? " • on-device speech" : " • server speech")")
+        note("Punch list listening\(hint) — \(listener.routeSummary) • \(listener.recognizerSummary)")
       } else if settings.requireWakePhrase {
-        note("Listening for “\(settings.wakePhrase)” — \(listener.routeSummary)\(listener.usingOnDevice ? " • on-device speech" : " • server speech (on-device unavailable)")")
+        note("Listening for “\(settings.wakePhrase)” — \(listener.routeSummary) • \(listener.recognizerSummary)")
       } else {
         note("Listening (no wake phrase) — \(listener.routeSummary)")
       }
@@ -306,10 +320,13 @@ final class AssistantCoordinator: ObservableObject {
   private func answer(question: String) async {
     state = .thinking
     lastQuestion = question
+    lastQuestionLanguage = detectLanguage(question)
     note("Q: \(question)")
 
     let lower = question.lowercased()
-    if ["forget that", "new conversation", "start over", "clear memory"].contains(where: { lower.contains($0) }) {
+    let forgetPhrases = ["forget that", "new conversation", "start over", "clear memory",
+                         "olvida eso", "nueva conversación", "nueva conversacion", "empezar de nuevo", "borrar la memoria"]
+    if forgetPhrases.contains(where: { lower.contains($0) }) {
       history.clear()
       await speakAndResume("Okay, starting fresh.")
       return
@@ -343,7 +360,7 @@ final class AssistantCoordinator: ObservableObject {
     do {
       let answer = try await client.ask(
         config: cfg,
-        systemPrompt: settings.systemPrompt,
+        systemPrompt: LanguagePrompt.withDirective(settings.systemPrompt),
         history: history.recent(),
         question: question,
         imageJPEG: jpeg,
@@ -392,7 +409,14 @@ final class AssistantCoordinator: ObservableObject {
     state = .speaking
     do { try AudioRoute.configure(allowPhoneFallback: settings.allowPhoneMic) } catch { note(error.localizedDescription) }
     let xaiKey = KeychainStore.get(account: AIProvider.xai.keychainAccount)
-    await speaker.speak(text, settings: settings, xaiAPIKey: xaiKey)
+    // Speak each reply in the language it is written in (Grok TTS `language` + iPhone voice fallback).
+    let language = detectLanguage(text) ?? lastQuestionLanguage
+    await speaker.speak(text, settings: settings, xaiAPIKey: xaiKey, languageCode: language)
+  }
+
+  /// NLLanguageRecognizer (constrained to English/Spanish in bilingual mode). nil if it can't tell.
+  private func detectLanguage(_ text: String) -> String? {
+    LanguageDetector.detect(text, constrainedToEnglishSpanish: ListeningLanguage.isBilingual(settings.localeID))
   }
 
   // MARK: - Punch list

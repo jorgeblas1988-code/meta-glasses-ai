@@ -22,6 +22,9 @@ public enum PunchCommandParser {
     "begin a punch list",
     "begin the punch list",
     "open punch list",
+    // Spanish
+    "iniciar punch list", "empezar punch list", "comenzar punch list",
+    "iniciar lista de pendientes", "empezar lista de pendientes", "comenzar lista de pendientes",
   ]
 
   public static let stopPhrases = [
@@ -36,6 +39,10 @@ public enum PunchCommandParser {
     "that's all",
     "thats all",
     "that is all",
+    // Spanish. "cancelar" ends the punch list; items already saved are kept (nothing is deleted).
+    "cancelar", "cancelar lista", "cancelar punch list", "cancelar la lista",
+    "detener punch list", "detener lista de pendientes", "parar punch list",
+    "eso es todo", "es todo",
   ]
 
   public static let donePhrases = [
@@ -53,6 +60,9 @@ public enum PunchCommandParser {
     "send the punch list",
     "send it",
     "done send",
+    // Spanish
+    "listo", "ya esta listo", "estoy listo", "terminado", "ya termine", "he terminado", "ya acabe",
+    "enviar a jb", "enviar lista", "enviar la lista", "enviar punch list",
   ]
 
   public static let undoPhrases = [
@@ -70,6 +80,9 @@ public enum PunchCommandParser {
     "scratch that",
     "forget the last one",
     "forget last",
+    // Spanish
+    "deshacer", "deshacer ultimo", "deshacer el ultimo", "deshacer eso",
+    "borrar el ultimo", "borra el ultimo", "borrar ultimo", "eliminar el ultimo", "quitar el ultimo",
   ]
 
   /// Phrases the wake-word listener should also treat as a trigger (no "hey glasses" required).
@@ -106,12 +119,15 @@ public enum PunchCommandParser {
       "hey glasses", "ok glasses", "okay glasses",
       "add an issue", "add a issue", "add issue", "add a note", "add note", "add an item", "add a item", "add item",
       "new issue", "new item", "log issue", "log a note",
-      "ok", "okay", "please", "alright", "all right",
+      "agregar un problema", "agregar problema", "agrega un problema", "agrega problema",
+      "anadir un problema", "anadir problema", "anade un problema", "anade problema", "nuevo problema",
+      "agregar una nota", "agregar nota",
+      "ok", "okay", "please", "alright", "all right", "por favor",
     ]
     var changed = true
     while changed {
       changed = false
-      let lower = s.lowercased()
+      let lower = foldKeepingLength(s)
       for f in fillers {
         if lower.hasPrefix(f + " ") || lower.hasPrefix(f + ",") {
           s = String(s.dropFirst(f.count)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -125,8 +141,16 @@ public enum PunchCommandParser {
     return s
   }
 
+  /// Lower-cases and strips diacritics without using any locale ("Añadir" -> "anadir"). Keeps the
+  /// character count so prefixes can be dropped from the original text; falls back to plain lower-casing
+  /// in the rare case folding changes the length.
+  static func foldKeepingLength(_ text: String) -> String {
+    let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+    return folded.count == text.count ? folded : text.lowercased()
+  }
+
   static func normalize(_ text: String) -> String {
-    let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US"))
+    let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
     let scalars = folded.unicodeScalars.map { CharacterSet.alphanumerics.union(.whitespaces).contains($0) ? Character($0) : " " }
     let collapsed = String(scalars).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     return collapsed.lowercased()
@@ -152,6 +176,7 @@ public enum PunchCommandParser {
       "set the site ", "set site ", "set the property ", "set property ",
       "site name ", "property name ",
       "property ", "site ",
+      "el sitio es ", "la propiedad es ", "cambiar el sitio a ", "sitio ", "propiedad ",
     ]
     for p in prefixes {
       if folded == p.trimmingCharacters(in: .whitespaces) { return nil }
@@ -170,10 +195,11 @@ public enum PunchCommandParser {
 
   /// "controller B" / "switch to controller A" with no station and no leftover problem description.
   static func controllerOnlyName(in original: String, folded: String) -> String? {
-    if folded.contains("station") || folded.contains(" sta ") || folded.hasSuffix(" sta") { return nil }
+    if folded.contains("station") || folded.contains("estacion") || folded.contains(" sta ") || folded.hasSuffix(" sta") { return nil }
     let prefixes = [
       "switch to controller ", "change to controller ", "set controller ", "use controller ",
       "current controller ", "controller is ", "controllers ", "controller ",
+      "cambiar a controlador ", "cambia a controlador ", "usar controlador ", "controlador es ", "controladores ", "controlador ",
     ]
     for p in prefixes {
       if folded == p.trimmingCharacters(in: .whitespaces) { return nil }
@@ -182,7 +208,8 @@ public enum PunchCommandParser {
         guard PunchItem.cleanTag(name) != nil else { return nil }
         // Leftover must look like a name, not a problem ("controller A is leaking").
         if name.split(separator: " ").count > 6 { return nil }
-        let leftoverHasIssue = ["leak", "broke", "broken", "flood", "clog", "damage", "issue", "problem", "not working", "is down"]
+        let leftoverHasIssue = ["leak", "broke", "broken", "flood", "clog", "damage", "issue", "problem", "not working", "is down",
+                              "fuga", "roto", "rota", "inundad", "tapad", "danad", "problema", "no funciona", "no sirve"]
           .contains { folded.contains($0) }
         if leftoverHasIssue { return nil }
         // Preserve the speaker's capitalization from the original when possible.

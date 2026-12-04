@@ -109,12 +109,19 @@ public enum AssistantIntent {
   public static let tellPrefixes = [
     "tell jb", "ask jb", "send to jb", "message jb", "text jb", "tell jay bee", "ask jay bee",
     "tell j b", "ask j b",
+    // Spanish (matched with accents and case folded, so "pregúntale" and "preguntale" both work)
+    "dile a jb", "dile a jay bee", "dile a jota be", "dile a j b",
+    "preguntale a jb", "preguntale a jay bee", "preguntale a jota be", "preguntale a j b",
+    "manda a jb", "manda a jay bee", "manda a jota be",
+    "mandale a jb", "enviale a jb", "avisale a jb", "avisa a jb", "escribele a jb", "mensaje a jb",
   ]
 
   /// If the utterance is a "tell/ask JB" command, returns the message text (which may be empty).
   public static func tellJBText(from utterance: String) -> String? {
     let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
-    let lower = trimmed.lowercased()
+    // Case and accents are folded locale-neutrally; the drop below needs the same character count.
+    let folded = trimmed.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+    let lower = folded.count == trimmed.count ? folded : trimmed.lowercased()
     for p in tellPrefixes.sorted(by: { $0.count > $1.count }) {
       guard lower.hasPrefix(p) else { continue }
       let after = trimmed.dropFirst(p.count).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -125,6 +132,12 @@ public enum AssistantIntent {
     }
     return nil
   }
+
+  static let spanishTriggers = [
+    "correo", "correos", "email", "recuerdame", "recuerdame que", "recordatorio", "recordarme",
+    "envia", "enviar", "enviale", "manda", "mandar", "mandale", "mensaje", "escribe", "redacta", "borrador",
+    "seguimiento", "llama a", "llamale", "agenda", "agendar", "programa una", "programar",
+  ]
 
   /// Quick look-at-this questions stay with the selected AI. Longer or action-y requests can go to JB.
   public static func isNonTrivial(_ text: String) -> Bool {
@@ -138,15 +151,20 @@ public enum AssistantIntent {
       "what color is that", "what color is this",
       "describe this", "describe that", "what do you see",
       "read that", "read this", "read it",
+      "que es eso", "que es esto", "que estoy viendo", "que estoy mirando", "que ves",
+      "describe esto", "describe eso", "lee esto", "lee eso", "de que color es esto", "de que color es eso",
     ]
     if quick.contains(where: { folded == $0 || folded.hasPrefix($0 + " ") }) { return false }
     let triggers = ["email", "remind", "schedule", "message", "write", "draft", "follow up", "follow-up", "call him", "call her", "send them", "send him", "send her"]
     if triggers.contains(where: { folded.contains($0) }) { return true }
+    // Spanish action words are matched as whole words/phrases ("manda un correo", "recuérdame…", "envía…").
+    let padded = " " + folded + " "
+    if spanishTriggers.contains(where: { padded.contains(" " + $0 + " ") }) { return true }
     return folded.split(whereSeparator: { $0.isWhitespace }).count >= 12
   }
 
   public static func fold(_ text: String) -> String {
-    let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US"))
+    let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
     let scalars = folded.unicodeScalars.map { CharacterSet.alphanumerics.union(.whitespaces).contains($0) ? Character($0) : " " }
     return String(scalars).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").lowercased()
   }
