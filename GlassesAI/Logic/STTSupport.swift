@@ -20,6 +20,19 @@ public enum GrokTranscription {
     "punch list", "controller", "station", "Nissho", "meter", "work order",
   ]
 
+  /// Built-in keyterms plus the user's custom wake phrase and its variants (capped for the API).
+  public static func keyterms(customPhrase: String) -> [String] {
+    var seen = Set<String>()
+    var out: [String] = []
+    for term in keyterms + WakeVariants.contextualStrings(for: customPhrase) {
+      let t = term.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !t.isEmpty, seen.insert(t.lowercased()).inserted else { continue }
+      out.append(t)
+      if out.count >= 50 { break }
+    }
+    return out
+  }
+
   public static func parse(_ data: Data) throws -> TranscriptResult {
     guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
       throw ChatPayloadError.malformedResponse

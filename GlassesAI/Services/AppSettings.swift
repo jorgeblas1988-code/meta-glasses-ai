@@ -232,3 +232,16 @@ enum SearchBudgetStore {
     if let data = try? JSONEncoder().encode(b) { d.set(data, forKey: key) }
   }
 }
+
+
+/// Today's background wake-spot STT usage (seconds of audio sent).
+enum STTBudgetStore {
+  private static let key = "sttWakeSpotBudgetToday"
+  static func load(_ d: UserDefaults = .standard) -> STTBudget {
+    if let data = d.data(forKey: key), let b = try? JSONDecoder().decode(STTBudget.self, from: data) { return b }
+    return STTBudget(day: STTBudget.dayKey())
+  }
+  static func save(_ b: STTBudget, _ d: UserDefaults = .standard) {
+    if let data = try? JSONEncoder().encode(b) { d.set(data, forKey: key) }
+  }
+}

@@ -93,7 +93,7 @@ struct SettingsView: View {
                 .font(.footnote).foregroundStyle(.secondary)
             }
           }
-          Text("When this is on (the default), both Q&A and punch-list listening only act after you say the phrase — for example “Hey Jarvis, what’s leaking?” or “Oye Jarvis, agrega un problema.” Typed notes do not need it. “Hey Jarvis” is the default (a real word, same in Spanish). “Hey JB” and “Oye JB” still work as a backup, including mis-hearings like “hey judy” or “hey jervis”. Pick Custom to type your own phrase; it stays selected even if the text matches a built-in name. “Tell JB …” / “Ask JB …” is unchanged. Turn the phrase off to act on every utterance.")
+          Text("When this is on (the default), both Q&A and punch-list listening only act after you say the phrase — for example “Hey Jarvis, what’s leaking?” or “Oye Jarvis, agrega un problema.” Typed notes do not need it. “Hey Jarvis” is the default (a real word, same in Spanish). “Hey JB” and “Oye JB” still work as a backup, including mis-hearings like “hey judy” or “hey jervis”. Pick Custom to type your own phrase; it stays selected even if the text matches a built-in name. Start listening before you lock the phone; Low Power Mode can still pause background listening. “Tell JB …” / “Ask JB …” is unchanged. Turn the phrase off to act on every utterance.")
             .font(.footnote).foregroundStyle(.secondary)
           Picker("Language", selection: $localeID) {
             ForEach(ListeningLanguage.options, id: \.id) { Text($0.label).tag($0.id) }

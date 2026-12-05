@@ -158,6 +158,19 @@ Apple's speech recognizer dies after about a minute; the app restarts it automat
   Settings → “Always include a photo” is on: start stream → first frame (≤ 4 s) → stop stream → AI → listen again.
   Stream errors (“Critical error, the stream should end”) are logged (🔎) and never shown as a modal alert.
   A rejected API key shows “xAI key rejected - paste a new key in Settings” and is spoken once.
+- **v1.1.9**
+  - **Custom wake phrases** get the same kind of fuzzy matching as the built-ins: generated
+    spellings, known variants for names like Ozzy (ozzie, aussie, osi, oz e…), phonetic
+    comparison, and a scored threshold. Ordinary speech (“hey”, “hey you”, “easy”, “is he”)
+    does not wake. If a hey/oye opener is heard but the phrase does not fire, the log shows
+    the verbatim transcript and the best score against your custom phrase (not “Hey JB”).
+    The custom phrase and its variants are also added to the recognizer’s contextual strings.
+  - **Locked phone**: the audio session, engine and mic tap stay up when the app goes
+    inactive or background (`UIBackgroundModes` already includes `audio`). A silent keeper
+    holds the “playing and recording” state. Apple’s on-device recognizer is kept (new tasks
+    are not started on a timer while locked). If it only hears “Hey” or goes quiet, short
+    speech bursts are sent to Grok STT to spot the wake phrase, capped at 5 minutes/day
+    (~$0.008). Start listening before locking; Low Power Mode can still pause this.
 - **v1.1.8**
   - **Custom wake phrase**: Settings now stores the chosen preset separately, so picking Custom
     shows the text field immediately and stays on Custom after you leave Settings or restart.

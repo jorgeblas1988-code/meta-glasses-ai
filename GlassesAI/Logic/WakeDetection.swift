@@ -187,12 +187,15 @@ public enum WakeDetection {
     var seen = Set<String>()
     var out: [String] = []
     func add(_ p: String) {
-      let k = WakeWordMatcher.normalize(p)
+      let k = canonical(p)
       guard !k.isEmpty, !seen.contains(k) else { return }
       seen.insert(k)
       out.append(p)
     }
     add(configured)
+    // Custom spellings are matched strictly (see customVariantHit) plus a phonetic score
+    // (fuzzyCustomHit). They are not fed through WakeWordMatcher, whose joined edit
+    // distance on a longer alias like "Hey Ozzie" would also accept "Hey izzi".
     for b in backupPhrases { add(b) }
     for a in aliases { add(a.phrase) }
     return out
@@ -212,7 +215,9 @@ public enum WakeDetection {
         let head = WakeWordMatcher.normalize(CommandNoise.strip(prefix))
         if head != canonical(phrase) { continue }
       }
-      let against = aliases.first { canonical($0.phrase) == canonical(phrase) }?.against ?? phrase
+      let against = aliases.first { canonical($0.phrase) == canonical(phrase) }?.against
+        ?? (canonical(phrase) == canonical(configuredPhrase) || WakeVariants.score(heard: phrase, configured: configuredPhrase) >= WakeVariants.matchThreshold
+            ? configuredPhrase : phrase)
       // Opener comes from the words the user actually said ("Oye Jarvis"), not from the alias we matched ("Hey Jarvis").
       let opener = opener(in: raw, wordIndexAfter: m.wordIndexAfter)
       let hit = WakeHit(
@@ -229,7 +234,92 @@ public enum WakeDetection {
         best = hit
       }
     }
+    if best == nil {
+      best = customVariantHit(in: raw, configuredPhrase: configuredPhrase)
+        ?? fuzzyCustomHit(in: raw, transcript: transcript, configuredPhrase: configuredPhrase)
+    }
     return best
+  }
+
+  /// Exact (normalized) match of a generated or known custom spelling: "hey aussie", "hey oz e", "heyozzy".
+  /// Unlike `WakeWordMatcher`, this does not allow extra edit distance on the alias itself.
+  public static func customVariantHit(in raw: [String], configuredPhrase: String) -> WakeHit? {
+    let cfg = WakeVariants.openerAndTail(configuredPhrase)
+    guard !cfg.tail.isEmpty else { return nil }
+    var tails = Set<String>()
+    tails.insert(cfg.tail)
+    for v in WakeVariants.phrases(for: configuredPhrase) {
+      let p = WakeVariants.openerAndTail(v)
+      if !p.tail.isEmpty { tails.insert(p.tail) }
+    }
+    let norm = raw.map { WakeWordMatcher.normalize($0) }
+    var best: (end: Int, window: String)?
+    let startLimit = min(raw.count, 8)
+    for i in 0..<startLimit {
+      let word = norm[i]
+      if cfg.opener.isEmpty || WakeVariants.isOpener(word) {
+        let tailStart = cfg.opener.isEmpty ? i : i + 1
+        for span in 1...3 where tailStart + span <= raw.count {
+          let heardTail = raw[tailStart..<(tailStart + span)].map { WakeWordMatcher.normalize($0) }.joined()
+          if tails.contains(heardTail) {
+            let end = tailStart + span
+            if best == nil || end >= best!.end { best = (end, rawPrefix(raw, end: end)) }
+          }
+        }
+      }
+      for prefix in ["hey", "oye", "hay", "ey", "a"] where word.hasPrefix(prefix) && word.count > prefix.count {
+        let rest = String(word.dropFirst(prefix.count))
+        if tails.contains(rest) {
+          let end = i + 1
+          if best == nil || end >= best!.end { best = (end, rawPrefix(raw, end: end)) }
+        }
+      }
+    }
+    guard let hit = best else { return nil }
+    return WakeHit(
+      remainder: raw[hit.end...].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines),
+      matchedAs: hit.window,
+      against: configuredPhrase,
+      opener: opener(in: raw, wordIndexAfter: hit.end),
+      wordIndexAfter: hit.end)
+  }
+
+  /// Phonetic / scored match of a custom phrase when none of the generated spellings hit via edit distance.
+  public static func fuzzyCustomHit(in raw: [String], transcript: String, configuredPhrase: String) -> WakeHit? {
+    _ = transcript
+    let cfg = WakeVariants.openerAndTail(configuredPhrase)
+    guard !cfg.tail.isEmpty else { return nil }
+    let norm = raw.map { WakeWordMatcher.normalize($0) }
+    var best: (end: Int, window: String, score: Double)?
+    func consider(end: Int, score: Double) {
+      guard score >= WakeVariants.matchThreshold else { return }
+      if best == nil || score > best!.score || (score == best!.score && end >= best!.end) {
+        best = (end, rawPrefix(raw, end: end), score)
+      }
+    }
+    let startLimit = min(raw.count, 8)
+    for i in 0..<startLimit {
+      let word = norm[i]
+      if cfg.opener.isEmpty || WakeVariants.isOpener(word) {
+        let tailStart = cfg.opener.isEmpty ? i : i + 1
+        for span in 1...3 where tailStart + span <= raw.count {
+          let heardTail = raw[tailStart..<(tailStart + span)].map { WakeWordMatcher.normalize($0) }.joined()
+          consider(end: tailStart + span, score: WakeVariants.tailScore(heard: heardTail, target: cfg.tail))
+        }
+      }
+      // Merged opener+tail in one token, e.g. "heyozzy" / "heyaussie".
+      for prefix in ["hey", "oye", "hay", "ey"] where word.hasPrefix(prefix) && word.count > prefix.count {
+        let rest = String(word.dropFirst(prefix.count))
+        consider(end: i + 1, score: WakeVariants.tailScore(heard: rest, target: cfg.tail))
+      }
+    }
+    guard let hit = best else { return nil }
+    return WakeHit(
+      remainder: raw[hit.end...].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines),
+      matchedAs: hit.window,
+      against: configuredPhrase,
+      opener: opener(in: raw, wordIndexAfter: hit.end),
+      wordIndexAfter: hit.end)
   }
 
   public static func strip(_ transcript: String, configuredPhrase: String) -> String {
@@ -240,6 +330,19 @@ public enum WakeDetection {
   /// Best almost-match in the transcript (no full hit, or a separate early window). Used for 🔎 tuning logs.
   /// Returns nil when the score is below `minScore` or a full match already covers the same words.
   public static func nearMiss(in transcript: String, configuredPhrase: String, minScore: Double = 0.55) -> WakeNearMiss? {
+    // When a custom phrase is active, never label the almost-wake as "Hey JB" / "Hey Jarvis".
+    // Score the configured phrase (and its variants) first; only fall back to built-in backups
+    // when the configured phrase itself is one of those built-ins.
+    if let custom = bestConfiguredWindow(in: transcript, configuredPhrase: configuredPhrase),
+       custom.score >= min(minScore, WakeVariants.nearMissThreshold), custom.score < 0.999 {
+      if let hit = lastMatch(in: transcript, configuredPhrase: configuredPhrase) {
+        if canonical(custom.window) == canonical(hit.matchedAs) { return nil }
+      }
+      return WakeNearMiss(text: custom.window, score: custom.score, against: configuredPhrase)
+    }
+    if WakePhrasePreset.of(stored: configuredPhrase) == .custom {
+      return nil
+    }
     let raw = WakeWordMatcher.words(in: transcript)
     guard !raw.isEmpty else { return nil }
     let targets = [configuredPhrase] + backupPhrases + aliases.map(\.against)
@@ -272,6 +375,38 @@ public enum WakeDetection {
       if canonical(miss.text) == canonical(hit.matchedAs) || miss.score < 0.55 { return nil }
     }
     return best
+  }
+
+  /// Best window scored against the *configured* phrase (custom or built-in), never against a backup.
+  public static func bestConfiguredWindow(in transcript: String, configuredPhrase: String) -> (window: String, score: Double)? {
+    let raw = WakeWordMatcher.words(in: transcript)
+    guard !raw.isEmpty else { return nil }
+    var best: (window: String, score: Double)?
+    let startLimit = min(raw.count, 8)
+    for i in 0..<startLimit {
+      for span in 1...4 where i + span <= raw.count {
+        let window = raw[i..<(i + span)].joined(separator: " ")
+        let score = WakeVariants.score(heard: window, configured: configuredPhrase)
+        if best == nil || score > best!.score {
+          best = (window, score)
+        }
+      }
+    }
+    return best
+  }
+
+  /// Verbatim transcript + best custom/configured score vs the wake threshold.
+  /// Logged when a hey/oye opener is heard but no wake fires.
+  public static func wakeCheck(in transcript: String, configuredPhrase: String) -> WakeCheck {
+    let opener = WakeVariants.openerHeard(in: transcript)
+    let best = bestConfiguredWindow(in: transcript, configuredPhrase: configuredPhrase)
+    return WakeCheck(
+      transcript: transcript.trimmingCharacters(in: .whitespacesAndNewlines),
+      against: configuredPhrase,
+      bestWindow: best?.window ?? "",
+      score: best?.score ?? 0,
+      threshold: WakeVariants.matchThreshold,
+      openerHeard: opener)
   }
 
   /// en-US for bilingual wake listening (English is the primary and is never dropped). Otherwise the Settings locale.

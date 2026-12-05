@@ -120,7 +120,46 @@ final class WakeWordListener: ObservableObject {
   private var rebuildAttempts = 0
   private var rebuildPending = false
 
+  /// Scene is inactive or background (phone locked or app off-screen).
+  private var sceneIsInactive = false
+  private var lastPartialAt = Date.distantPast
+  private var lastHeartbeatAt = Date.distantPast
+  private var burst = SpeechBurstTracker()
+  private var lastWakeSpotSent: Date?
+  private var wakeSpotTimes: [Date] = []
+  private var wakeSpotInFlight = false
+
+  /// Grok STT for a short background clip. Returns the transcript, or nil. Wired by the coordinator.
+  var transcribeBackgroundClip: ((Data, Double) async -> String?)?
+
+  var engineIsRunning: Bool { engine.isRunning }
+  /// Negative if no partial has arrived this session.
+  var secondsSincePartial: TimeInterval {
+    lastPartialAt == .distantPast ? -1 : Date().timeIntervalSince(lastPartialAt)
+  }
+
   private func diag(_ text: String) { onDiagnostic?(text) }
+
+  /// Called from the assistant when the scene moves to/from the foreground.
+  /// The audio session, engine and tap are left running; we never tear them down here.
+  func setSceneInactive(_ inactive: Bool, label: String) {
+    let changed = sceneIsInactive != inactive
+    sceneIsInactive = inactive
+    if inactive {
+      BackgroundAudioKeeper.shared.start()
+    } else {
+      BackgroundAudioKeeper.shared.stop()
+    }
+    guard changed, phase != .stopped else { return }
+    let partial: String
+    if secondsSincePartial < 0 {
+      partial = "no Apple partials yet"
+    } else {
+      let snippet = liveTranscript.isEmpty ? "empty" : "“\(liveTranscript.prefix(60))”"
+      partial = String(format: "last Apple partial %.1f s ago (%@)", secondsSincePartial, snippet)
+    }
+    diag("App \(label) — engine \(engine.isRunning ? "running" : "STOPPED"), mic \(Int(tapSampleRate)) Hz, task age \(Int(Date().timeIntervalSince(taskStartedAt))) s, \(partial). Session stays playAndRecord; listening is not torn down.")
+  }
 
   // MARK: - Permissions
 
@@ -174,6 +213,10 @@ final class WakeWordListener: ObservableObject {
     awakeRestarts = 0
     wakeConsumed = false
     sourceLocale = nil
+    lastPartialAt = Date.distantPast
+    lastHeartbeatAt = Date.distantPast
+    burst.reset()
+    wakeSpotInFlight = false
 
     resetCapture()
     beginRecognitionTask()
@@ -258,6 +301,7 @@ final class WakeWordListener: ObservableObject {
     generation += 1
     cancelTasks()
     box.set([])
+    BackgroundAudioKeeper.shared.stop()
     if engine.isRunning { engine.stop() }
     engine.inputNode.removeTap(onBus: 0)
     observers.forEach { NotificationCenter.default.removeObserver($0) }
@@ -344,8 +388,7 @@ final class WakeWordListener: ObservableObject {
   }
 
   private func contextualStrings(for slot: Slot, config cfg: Config) -> [String] {
-    var context = [
-      cfg.wakePhrase,
+    var context = WakeVariants.contextualStrings(for: cfg.wakePhrase) + [
       "Jarvis", "Hey Jarvis", "Oye Jarvis", "Hey Jervis", "Hey Jarvas",
       "hey jay bee", "hey JV", "hey J B", "JB", "jay bee", "Hey JB", "Oye JB", "Hey Judy",
       "punch list", "controller", "station", "work order",
@@ -376,6 +419,7 @@ final class WakeWordListener: ObservableObject {
       slot.text = text
       slot.confidence = confidence
       slot.quickFailures = 0
+      lastPartialAt = Date()
       refreshTranscript()
     }
 
@@ -590,6 +634,15 @@ final class WakeWordListener: ObservableObject {
   }
 
   private func logNearMiss(in transcript: String, configured: String) {
+    let check = WakeDetection.wakeCheck(in: transcript, configuredPhrase: configured)
+    if check.openerHeard {
+      let line = "Wake check: \(check.logText)"
+      if line != lastNearMissLog {
+        lastNearMissLog = line
+        diag(line)
+      }
+      return
+    }
     guard let miss = WakeDetection.nearMiss(in: transcript, configuredPhrase: configured) else { return }
     if miss.logText == lastNearMissLog { return }
     lastNearMissLog = miss.logText
@@ -666,12 +719,24 @@ final class WakeWordListener: ObservableObject {
     let now = Date()
     switch phase {
     case .listening:
+      if sceneIsInactive {
+        maybeBackgroundHeartbeat(now: now)
+        maybeBackgroundWakeSpot(now: now)
+        // Do not start a fresh SFSpeechRecognitionTask on a timer while locked —
+        // new tasks often fail or return nothing from the background. Keep the
+        // current one until it ends on its own; handleRecognition will restart it.
+        break
+      }
       // Roll the recogniser over every ~50 s, but only while nobody is mid-sentence.
       if now.timeIntervalSince(taskStartedAt) > 50, now.timeIntervalSince(lastChange) > 1.5 {
         diag("Recognizer rollover after \(Int(now.timeIntervalSince(taskStartedAt))) s (Apple's ~1 minute limit) — restarting, still listening")
         restartTaskIfNeeded()
       }
     case .awake:
+      if sceneIsInactive {
+        maybeBackgroundHeartbeat(now: now)
+        maybeBackgroundWakeSpot(now: now)
+      }
       let decision = AwakePolicy.tick(
         age: now.timeIntervalSince(awakeSince),
         quiet: now.timeIntervalSince(lastChange),
@@ -702,6 +767,83 @@ final class WakeWordListener: ObservableObject {
     phase = .listening
     onWakeCancelled?()
     restartTaskIfNeeded()
+  }
+
+  // MARK: - Lock screen / background
+
+  private func maybeBackgroundHeartbeat(now: Date) {
+    guard now.timeIntervalSince(lastHeartbeatAt) >= BackgroundWakePolicy.heartbeat else { return }
+    lastHeartbeatAt = now
+    let partial: String
+    if secondsSincePartial < 0 {
+      partial = "no Apple partials this session"
+    } else {
+      let snippet = liveTranscript.isEmpty ? "empty" : "“\(liveTranscript.prefix(50))”"
+      partial = String(format: "last Apple partial %.1f s ago (%@)", secondsSincePartial, snippet)
+    }
+    diag("Background heartbeat — engine \(engine.isRunning ? "running" : "STOPPED"), \(partial), still listening for “\(config?.wakePhrase ?? "")”")
+  }
+
+  private func maybeBackgroundWakeSpot(now: Date) {
+    let rms = questionAudio.recentRMS(window: 0.2)
+    let step = burst.advance(isSpeech: SpeechVAD.isSpeech(rms), dt: 0.15)
+    guard step == .complete else { return }
+    let speechFor = burst.speechFor
+    burst.reset()
+    guard phase == .listening || phase == .awake, let transcribe = transcribeBackgroundClip, !wakeSpotInFlight else { return }
+    guard let clip = questionAudio.peekRecentWAV(maxSeconds: BackgroundWakePolicy.maxClip) else { return }
+    wakeSpotTimes = wakeSpotTimes.filter { now.timeIntervalSince($0) < 60 }
+    if let why = BackgroundWakePolicy.skipReason(
+      clipDuration: clip.duration,
+      usedToday: STTBudgetStore.load().rolled(to: STTBudget.dayKey()).wakeSpotSeconds,
+      clipsInLastMinute: wakeSpotTimes.count,
+      lastSent: lastWakeSpotSent,
+      now: now
+    ) {
+      if why != "cooldown" {
+        diag("Background speech burst (\(String(format: "%.1f", speechFor)) s) not sent to Grok STT — \(why)")
+      }
+      return
+    }
+    // If Apple just produced a partial and already had a chance to match, still send:
+    // the v1.1.8 log showed only “Hey” arriving while locked.
+    wakeSpotInFlight = true
+    lastWakeSpotSent = now
+    wakeSpotTimes.append(now)
+    let duration = clip.duration
+    diag(String(format: "Background speech burst — sending %.1f s to Grok STT to spot the wake phrase (Apple last partial %@)",
+                duration,
+                secondsSincePartial < 0 ? "none" : String(format: "%.1f s ago", secondsSincePartial)))
+    Task { @MainActor [weak self] in
+      defer { self?.wakeSpotInFlight = false }
+      guard let self, self.phase == .listening else { return }
+      let text = await transcribe(clip.data, duration)
+      guard let text, !text.isEmpty else {
+        self.diag("Background Grok STT returned no text")
+        return
+      }
+      let configured = self.config?.wakePhrase ?? ""
+      if self.phase == .awake {
+        let stripped = WakeDetection.strip(text, configuredPhrase: configured)
+        let use = stripped.isEmpty ? text : stripped
+        self.diag("Background Grok STT (question): “\(use.prefix(80))”")
+        if !use.isEmpty {
+          self.applyCapture(text: use, announceWake: false, hit: nil)
+          if !QuestionQuality.isTooShort(use) {
+            self.finishQuestion(reason: "background Grok STT after a speech burst")
+          }
+        }
+        return
+      }
+      if let hit = WakeDetection.lastMatch(in: text, configuredPhrase: configured) {
+        self.diag("Background Grok STT heard “\(text.prefix(80))” — wake “\(hit.matchedAs)” as \(hit.against)")
+        self.sourceLocale = self.slots.first?.localeID
+        self.applyCapture(text: hit.remainder, announceWake: true, hit: hit)
+      } else {
+        let check = WakeDetection.wakeCheck(in: text, configuredPhrase: configured)
+        self.diag("Background Grok STT: “\(text.prefix(80))” — no wake. \(check.logText)")
+      }
+    }
   }
 
   // MARK: - Interruptions & route changes

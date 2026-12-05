@@ -111,6 +111,10 @@ final class AssistantCoordinator: ObservableObject {
     }
     jb.onReplies = { [weak self] items in self?.jbRepliesArrived(items) }
     client.onDiagnostic = { [weak self] msg in self?.note(msg) }
+    listener.transcribeBackgroundClip = { [weak self] data, duration in
+      guard let self else { return nil }
+      return await self.transcribeBackgroundWakeClip(data, duration: duration)
+    }
     observeAudioSession()
     reloadLists()
     jb.startPollingIfNeeded()
@@ -218,10 +222,14 @@ final class AssistantCoordinator: ObservableObject {
     if phase != appPhase {
       let name = phase == .active ? "foreground" : phase == .background ? "background" : "inactive"
       note("🔎 App \(name) — state: \(state.label)\(state.isRunning ? ", mic \(listener.phase == .stopped ? "stopped" : "running")" : "")")
-      if phase == .background, state.isRunning || punchListActive { beginKeepAlive("moving to the background") }
+      // While the mic/engine is running, UIBackgroundModes:audio + playAndRecord keep the
+      // app alive. A beginBackgroundTask here would expire in ~30 s and look like a suspend.
       if phase != .active { liveSyncIfDue(force: true, reason: "app left the foreground") }
     }
     appPhase = phase
+    if state.isRunning || punchListActive || listener.phase != .stopped {
+      listener.setSceneInactive(phase != .active, label: phase == .active ? "foreground" : phase == .background ? "background" : "inactive")
+    }
     if phase == .active, wantListening, !punchListActive, state.isFailed, sessionTask == nil || sessionTask?.isCancelled == true {
       note("🔎 Back in the foreground after listening failed — restarting")
       state = .starting
@@ -420,7 +428,8 @@ final class AssistantCoordinator: ObservableObject {
        let key = KeychainStore.get(account: AIProvider.xai.keychainAccount), !key.isEmpty {
       note(String(format: "🔎 Transcribing %.1f s of question audio with Grok STT…", audio.duration))
       let lang = lastQuestionLanguage ?? ListeningLanguage.languageCode(of: settings.localeID)
-      if let result = await GrokSTT.transcribe(wav: audio.data, language: lang, apiKey: key) {
+      if let result = await GrokSTT.transcribe(wav: audio.data, language: lang, apiKey: key,
+                                              extraKeyterms: WakeVariants.contextualStrings(for: settings.wakePhrase)) {
         let stripped = WakeDetection.strip(result.text, configuredPhrase: settings.wakePhrase)
         note("🔎 Grok STT: \(GrokTranscription.costSummary(duration: result.duration > 0 ? result.duration : audio.duration)) — “\(stripped.prefix(80))”")
         if !QuestionQuality.isTooShort(stripped) {
@@ -1348,6 +1357,43 @@ final class AssistantCoordinator: ObservableObject {
   private func speakNewJBReplies() async {
     _ = await jb.pollOnce()
     await drainReplyQueue()
+  }
+
+  /// Short background / lock-screen clip → Grok STT, used to spot the wake phrase when Apple's
+  /// recognizer only returns “Hey” (or nothing) while the phone is locked. Cost is $0.10/hour
+  /// of audio, capped at 5 minutes per day (~$0.008).
+  private func transcribeBackgroundWakeClip(_ data: Data, duration: Double) async -> String? {
+    let key = KeychainStore.get(account: AIProvider.xai.keychainAccount)
+    guard let key, !key.isEmpty else {
+      note("🔎 Background wake-spot STT skipped — no xAI key saved")
+      return nil
+    }
+    var budget = STTBudgetStore.load()
+    let day = STTBudget.dayKey()
+    budget = budget.rolled(to: day)
+    if let why = BackgroundWakePolicy.skipReason(
+      clipDuration: duration,
+      usedToday: budget.wakeSpotSeconds,
+      clipsInLastMinute: 0,
+      lastSent: nil
+    ), why.contains("cap") {
+      note("🔎 Background wake-spot STT skipped — \(why)")
+      return nil
+    }
+    let result = await GrokSTT.transcribe(
+      wav: data,
+      language: ListeningLanguage.languageCode(of: settings.localeID),
+      apiKey: key,
+      extraKeyterms: WakeVariants.contextualStrings(for: settings.wakePhrase))
+    if let result {
+      let billed = result.duration > 0 ? result.duration : duration
+      budget = budget.recording(seconds: billed, on: day)
+      STTBudgetStore.save(budget)
+      note("🔎 Background Grok STT: \(GrokTranscription.costSummary(duration: billed)) (today \(Int(budget.wakeSpotSeconds)) s of \(Int(BackgroundWakePolicy.dailyCap)) s) — “\(result.text.prefix(80))”")
+      return result.text
+    }
+    note("🔎 Background Grok STT failed or timed out")
+    return nil
   }
 
   // MARK: - Phone call / audio interruptions

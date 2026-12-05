@@ -7,7 +7,8 @@ enum GrokSTT {
     wav: Data,
     language: String?,
     apiKey: String,
-    timeout: TimeInterval = GrokTranscription.requestTimeout
+    timeout: TimeInterval = GrokTranscription.requestTimeout,
+    extraKeyterms: [String] = []
   ) async -> TranscriptResult? {
     let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !key.isEmpty, !wav.isEmpty else { return nil }
@@ -18,7 +19,7 @@ enum GrokSTT {
     req.httpMethod = "POST"
     req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
     req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-    req.httpBody = multipartBody(wav: wav, language: language, boundary: boundary)
+    req.httpBody = multipartBody(wav: wav, language: language, boundary: boundary, extraKeyterms: extraKeyterms)
 
     do {
       let (data, response) = try await URLSession.shared.data(for: req)
@@ -31,7 +32,7 @@ enum GrokSTT {
   }
 
   /// `file` must be the last multipart field, per xAI's docs.
-  private static func multipartBody(wav: Data, language: String?, boundary: String) -> Data {
+  private static func multipartBody(wav: Data, language: String?, boundary: String, extraKeyterms: [String] = []) -> Data {
     var d = Data()
     func field(_ name: String, _ value: String) {
       d.append("--\(boundary)\r\n".data(using: .utf8)!)
@@ -42,7 +43,15 @@ enum GrokSTT {
     field("format", "true")
     let lang = (language ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     if !lang.isEmpty { field("language", ListeningLanguage.languageCode(of: lang)) }
-    for term in GrokTranscription.keyterms { field("keyterm", term) }
+    var terms: [String] = []
+    var seen = Set<String>()
+    for term in GrokTranscription.keyterms + extraKeyterms {
+      let t = term.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !t.isEmpty, seen.insert(t.lowercased()).inserted else { continue }
+      terms.append(t)
+      if terms.count >= 50 { break }
+    }
+    for term in terms { field("keyterm", term) }
     d.append("--\(boundary)\r\n".data(using: .utf8)!)
     d.append("Content-Disposition: form-data; name=\"file\"; filename=\"question.wav\"\r\n".data(using: .utf8)!)
     d.append("Content-Type: audio/wav\r\n\r\n".data(using: .utf8)!)

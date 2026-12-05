@@ -47,6 +47,29 @@ final class QuestionAudio: @unchecked Sendable {
     return (WaveFile.pcm16(samples: copy, sampleRate: rate), duration)
   }
 
+  /// Last `window` seconds of audio as normalized RMS (0...1). Does not consume the buffer.
+  func recentRMS(window: TimeInterval = 0.2) -> Double {
+    lock.lock()
+    let rate = sampleRate
+    let n = max(1, Int(Double(rate) * window))
+    let slice = Array(samples.suffix(n))
+    lock.unlock()
+    return SpeechVAD.normalizedRMS(slice)
+  }
+
+  /// Copy of the last `maxSeconds` of audio as a WAV, without clearing the ring (so a later
+  /// question can still include pre-roll). Nil if the buffer is shorter than Grok's minimum.
+  func peekRecentWAV(maxSeconds: TimeInterval) -> (data: Data, duration: Double)? {
+    lock.lock()
+    let rate = sampleRate
+    let n = max(1, Int(Double(rate) * maxSeconds))
+    let copy = Array(samples.suffix(n))
+    lock.unlock()
+    guard copy.count >= Int(Double(rate) * GrokTranscription.minDuration) else { return nil }
+    let duration = WaveFile.duration(sampleCount: copy.count, sampleRate: rate)
+    return (WaveFile.pcm16(samples: copy, sampleRate: rate), duration)
+  }
+
   private static func monoInt16(_ buffer: AVAudioPCMBuffer) -> [Int16] {
     let n = Int(buffer.frameLength)
     guard n > 0 else { return [] }
