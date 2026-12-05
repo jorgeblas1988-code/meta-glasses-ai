@@ -255,7 +255,7 @@ struct SettingsView: View {
         WakeTrainingView(
           phrase: wakePhrase,
           requireOnDevice: requireOnDevice,
-          allowPhoneFallback: allowPhoneFallback,
+          allowPhoneFallback: allowPhoneMic,
           onSaved: saveLearned
         )
         .environmentObject(assistant)
