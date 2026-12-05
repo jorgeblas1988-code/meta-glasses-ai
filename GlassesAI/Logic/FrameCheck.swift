@@ -72,13 +72,16 @@ public enum FrameCheck {
     }
     let age = now.timeIntervalSince(frame.capturedAt)
     if age > maxAge { return .stale(reason: String(format: "%.1f s old", age)) }
-    if let stats, stats.stdDev < flatStdDev {
+    if let stats, isUnusable(stats) {
       return .blank(reason: String(format: "brightness %.0f, variation %.1f", stats.mean, stats.stdDev))
     }
-    if let stats, stats.mean < blackMean {
-      return .blank(reason: String(format: "almost black (brightness %.1f)", stats.mean))
-    }
     return .ok
+  }
+
+  /// Only a truly flat black or flat white frame is rejected. A dark but textured room is a real photo.
+  public static func isUnusable(_ stats: PixelStats) -> Bool {
+    if stats.stdDev < 1.0 { return true }   // no texture at all (true black/white/gray frame)
+    return stats.stdDev < flatStdDev && (stats.mean < 18 || stats.mean > 240)
   }
 
   /// "0.4 s old, 38 KB, 504x896" for the activity log.

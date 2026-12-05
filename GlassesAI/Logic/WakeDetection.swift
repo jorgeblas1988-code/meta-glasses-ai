@@ -1,0 +1,266 @@
+import Foundation
+
+/// Wake-phrase presets shown in Settings. The default is "Hey Jarvis" (a real dictionary word,
+/// three distinct syllables, same pronunciation in Spanish — "Oye Jarvis" means a Spanish question).
+/// "Hey JB" and its fuzzy variants stay as a backup. "Tell JB" / "Ask JB" routing is unchanged.
+public enum WakePhrasePreset: String, CaseIterable, Identifiable, Sendable {
+  case jarvis
+  case heyJB
+  case jbListen
+  case custom
+
+  public var id: String { rawValue }
+
+  public var label: String {
+    switch self {
+    case .jarvis: return "Hey Jarvis"
+    case .heyJB: return "Hey JB"
+    case .jbListen: return "JB listen"
+    case .custom: return "Custom"
+    }
+  }
+
+  /// Stored wake-phrase string for this preset (empty for custom — the user types it).
+  public var phrase: String {
+    switch self {
+    case .jarvis: return "Hey Jarvis"
+    case .heyJB: return "Hey JB"
+    case .jbListen: return "JB listen"
+    case .custom: return ""
+    }
+  }
+
+  public static let defaultPhrase = "Hey Jarvis"
+
+  public static func of(stored phrase: String) -> WakePhrasePreset {
+    let t = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+    return allCases.first { $0 != .custom && $0.phrase.compare(t, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame } ?? .custom
+  }
+}
+
+public enum WakeOpener: String, Equatable, Sendable {
+  case english
+  case spanish
+}
+
+public struct WakeHit: Equatable, Sendable {
+  /// Words after the wake phrase, original spelling.
+  public var remainder: String
+  /// How the recognizer actually spelled the wake phrase, e.g. "Hey Judy".
+  public var matchedAs: String
+  /// Which phrase family this counted as, e.g. "Hey Jarvis".
+  public var against: String
+  public var opener: WakeOpener
+  /// Index in the original word list of the first remainder word (end of the wake phrase).
+  public var wordIndexAfter: Int
+}
+
+public struct WakeNearMiss: Equatable, Sendable {
+  public var text: String
+  public var score: Double
+  public var against: String
+  /// "hey judy ~ Hey JB  0.82"
+  public var logText: String {
+    "“\(text)” ≈ “\(against)”  \(String(format: "%.2f", score))"
+  }
+}
+
+/// Finds the configured wake phrase AND the built-in Jarvis / JB backups (with known mis-hearings)
+/// in a live transcript. Pure Foundation so it can be unit-tested.
+public enum WakeDetection {
+  public static let spanishOpeners: Set<String> = ["oye", "oy", "ey", "ei"]
+
+  /// Phrases that only count as a wake if the speaker continued (otherwise "hey travis" or "baby" are just words).
+  /// "Hey Jarvis" / "Oye Jarvis" alone still wake — the user may pause before the question.
+  public static let requiresQuestionCanon: Set<String> = Set(
+    ["hey travis", "oye travis", "travis", "jarvis", "baby", "babe"].map { canonical($0) }
+  )
+  public static let startOnlyCanon: Set<String> = Set(["baby", "babe"].map { canonical($0) })
+
+  /// Always accepted in addition to the configured phrase, so "Hey JB" still works when the default is "Hey Jarvis".
+  public static let backupPhrases = ["Hey Jarvis", "Oye Jarvis", "Hey JB", "Oye JB", "JB listen"]
+
+  /// Known STT misspellings, all matched with the regular WakeWordMatcher (accents/case folded, letter names collapsed).
+  public static let aliases: [(phrase: String, against: String)] = [
+    // Jarvis
+    ("Hey Jarvis", "Hey Jarvis"), ("Oye Jarvis", "Hey Jarvis"), ("Ey Jarvis", "Hey Jarvis"),
+    ("Hey Jervis", "Hey Jarvis"), ("Hey Jarvas", "Hey Jarvis"), ("Hey Jarviss", "Hey Jarvis"),
+    ("A Jarvis", "Hey Jarvis"), ("Hay Jarvis", "Hey Jarvis"), ("Hey Jarvis", "Hey Jarvis"),
+    ("Hey Travis", "Hey Jarvis"), ("Oye Travis", "Hey Jarvis"),
+    ("Jarvis", "Hey Jarvis"), ("Oye Jarvis", "Hey Jarvis"),
+    // JB
+    ("Hey JB", "Hey JB"), ("Oye JB", "Hey JB"), ("Ey JB", "Hey JB"),
+    ("Hey Jay Bee", "Hey JB"), ("Hey J B", "Hey JB"), ("Hey Jaybee", "Hey JB"),
+    ("Hey GB", "Hey JB"), ("A JB", "Hey JB"), ("Hey JV", "Hey JB"),
+    ("Hey Judy", "Hey JB"), ("Hey Jady", "Hey JB"), ("Hey JD", "Hey JB"),
+    ("Oye Jota Be", "Hey JB"), ("Ey Jota Be", "Hey JB"), ("Hey Jota Be", "Hey JB"),
+    ("Baby", "Hey JB"), ("Babe", "Hey JB"),
+    // JB listen
+    ("JB listen", "JB listen"), ("Jay Bee listen", "JB listen"), ("Jaybee listen", "JB listen"),
+  ]
+
+  public static func phrasesToTry(configured: String) -> [String] {
+    var seen = Set<String>()
+    var out: [String] = []
+    func add(_ p: String) {
+      let k = WakeWordMatcher.normalize(p)
+      guard !k.isEmpty, !seen.contains(k) else { return }
+      seen.insert(k)
+      out.append(p)
+    }
+    add(configured)
+    for b in backupPhrases { add(b) }
+    for a in aliases { add(a.phrase) }
+    return out
+  }
+
+  public static func lastMatch(in transcript: String, configuredPhrase: String) -> WakeHit? {
+    let raw = WakeWordMatcher.words(in: transcript)
+    var best: WakeHit?
+    for phrase in phrasesToTry(configured: configuredPhrase) {
+      guard let m = WakeWordMatcher(phrase: phrase).lastMatch(in: transcript) else { continue }
+      if requiresQuestionCanon.contains(canonical(phrase)), QuestionQuality.meaningfulWords(m.remainder).isEmpty {
+        continue
+      }
+      // "baby" / "babe" only count at the start of the utterance (after leading filler), never mid-sentence.
+      if startOnlyCanon.contains(canonical(phrase)) {
+        let prefix = raw.prefix(m.wordIndexAfter).joined(separator: " ")
+        let head = WakeWordMatcher.normalize(CommandNoise.strip(prefix))
+        if head != canonical(phrase) { continue }
+      }
+      let against = aliases.first { canonical($0.phrase) == canonical(phrase) }?.against ?? phrase
+      // Opener comes from the words the user actually said ("Oye Jarvis"), not from the alias we matched ("Hey Jarvis").
+      let opener = opener(in: raw, wordIndexAfter: m.wordIndexAfter)
+      let hit = WakeHit(
+        remainder: m.remainder,
+        matchedAs: rawPrefix(raw, end: m.wordIndexAfter),
+        against: against,
+        opener: opener,
+        wordIndexAfter: m.wordIndexAfter)
+      if let b = best {
+        if hit.wordIndexAfter > b.wordIndexAfter || (hit.wordIndexAfter == b.wordIndexAfter && hit.matchedAs.count >= b.matchedAs.count) {
+          best = hit
+        }
+      } else {
+        best = hit
+      }
+    }
+    return best
+  }
+
+  public static func strip(_ transcript: String, configuredPhrase: String) -> String {
+    lastMatch(in: transcript, configuredPhrase: configuredPhrase)?.remainder
+      ?? transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// Best almost-match in the transcript (no full hit, or a separate early window). Used for 🔎 tuning logs.
+  /// Returns nil when the score is below `minScore` or a full match already covers the same words.
+  public static func nearMiss(in transcript: String, configuredPhrase: String, minScore: Double = 0.55) -> WakeNearMiss? {
+    let raw = WakeWordMatcher.words(in: transcript)
+    guard !raw.isEmpty else { return nil }
+    let targets = [configuredPhrase] + backupPhrases + aliases.map(\.against)
+    var uniqueTargets: [String] = []
+    var seen = Set<String>()
+    for t in targets {
+      let k = canonical(t)
+      if seen.insert(k).inserted { uniqueTargets.append(t) }
+    }
+    var best: WakeNearMiss?
+    let maxSpan = 4
+    let startLimit = min(raw.count, 6)
+    for i in 0..<startLimit {
+      for span in 1...maxSpan where i + span <= raw.count {
+        let window = raw[i..<(i + span)].joined(separator: " ")
+        let joined = canonical(window)
+        guard joined.count >= 3 else { continue }
+        for target in uniqueTargets {
+          let score = similarity(joined, canonical(target))
+          if score >= minScore, score < 0.999 {
+            if best == nil || score > best!.score {
+              best = WakeNearMiss(text: window, score: score, against: target)
+            }
+          }
+        }
+      }
+    }
+    // If we already have a real match, only report a near-miss when it's a *different* window (helps catch "Hey Judy" before it was added as an alias).
+    if let hit = lastMatch(in: transcript, configuredPhrase: configuredPhrase), let miss = best {
+      if canonical(miss.text) == canonical(hit.matchedAs) || miss.score < 0.55 { return nil }
+    }
+    return best
+  }
+
+  /// en-US for bilingual wake listening (English is the primary and is never dropped). Otherwise the Settings locale.
+  public static func wakeLocaleID(settingsLocaleID: String) -> String {
+    ListeningLanguage.isBilingual(settingsLocaleID) ? "en-US" : ListeningLanguage.primaryLocaleID(for: settingsLocaleID)
+  }
+
+  /// After the wake phrase: "Oye Jarvis" / "Oye JB" → es-MX; "Hey Jarvis" / "Hey JB" → en-US (or the single Settings language).
+  public static func questionLocaleID(settingsLocaleID: String, opener: WakeOpener) -> String {
+    guard ListeningLanguage.isBilingual(settingsLocaleID) else {
+      return ListeningLanguage.primaryLocaleID(for: settingsLocaleID)
+    }
+    return opener == .spanish ? "es-MX" : "en-US"
+  }
+
+  public static func opener(forPhrase phrase: String) -> WakeOpener {
+    let first = WakeWordMatcher.words(in: phrase).first.map { WakeWordMatcher.normalize($0) } ?? ""
+    return spanishOpeners.contains(first) ? .spanish : .english
+  }
+
+  public static func opener(in raw: [String], wordIndexAfter: Int) -> WakeOpener {
+    let consumed = raw.prefix(min(max(0, wordIndexAfter), raw.count)).map { WakeWordMatcher.normalize($0) }
+    return consumed.contains(where: { spanishOpeners.contains($0) }) ? .spanish : .english
+  }
+
+  public static func similarity(_ a: String, _ b: String) -> Double {
+    if a == b { return 1 }
+    let n = max(a.count, b.count)
+    guard n > 0 else { return 1 }
+    return 1 - Double(WakeWordMatcher.levenshtein(a, b)) / Double(n)
+  }
+
+  static func canonical(_ text: String) -> String {
+    WakeWordMatcher.words(in: text).map { WakeWordMatcher.normalize($0) }.filter { !$0.isEmpty }.joined()
+  }
+
+  static func rawPrefix(_ raw: [String], end: Int) -> String {
+    guard end > 0 else { return "" }
+    return raw.prefix(min(end, raw.count)).joined(separator: " ")
+  }
+}
+
+public enum QuestionQuality {
+  /// Words that carry meaning, after leading noise is stripped. Single letters and leftover fillers are dropped.
+  public static func meaningfulWords(_ text: String) -> [String] {
+    let stripped = CommandNoise.strip(text)
+    return WakeWordMatcher.words(in: stripped).filter { w in
+      let n = WakeWordMatcher.normalize(w)
+      if n.isEmpty || n.count == 1 { return false }
+      if CommandNoise.noiseWords.contains(n) { return false }
+      return true
+    }
+  }
+
+  /// A question with fewer than two real words is too thin to send to Grok (e.g. "Baby what", "yeah").
+  public static func isTooShort(_ text: String) -> Bool {
+    meaningfulWords(text).count < 2
+  }
+
+  /// Keep a longer remainder when a later partial shrinks or garbles it.
+  /// "what do you see" stays even if the next partial is "Baby what".
+  public static func prefer(current: String, incoming: String) -> String {
+    let c = current.trimmingCharacters(in: .whitespacesAndNewlines)
+    let i = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+    if i.isEmpty { return c }
+    if c.isEmpty { return i }
+    if i.count >= c.count { return i }
+    return c
+  }
+
+  public static func didntCatchLine(language: String?) -> String {
+    ListeningLanguage.languageCode(of: language ?? "en") == "es"
+      ? "Perdón, no te escuché bien."
+      : "Sorry, I didn't catch that."
+  }
+}

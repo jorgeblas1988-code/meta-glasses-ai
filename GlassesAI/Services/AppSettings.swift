@@ -5,6 +5,7 @@ import Foundation
 enum Keys {
   static let provider = "provider"
   static let wakePhrase = "wakePhrase"
+  static let transcribeWithGrok = "transcribeWithGrok"
   static let requireWakePhrase = "requireWakePhrase"
   static let jbWebhookURL = "jbWebhookURL"
   static let sendNonTrivialToJB = "sendNonTrivialToJB"
@@ -31,7 +32,8 @@ enum Keys {
 
 enum Defaults {
   static let provider = AIProvider.xai.rawValue
-  static let wakePhrase = "Hey JB"
+  static let wakePhrase = WakePhrasePreset.defaultPhrase
+  static let transcribeWithGrok = true   // v1.1.7: Grok STT for the question, $0.10/hr (~$0.0003 per question)
   static let requireWakePhrase = true
   static let jbWebhookURL = ""
   static let sendNonTrivialToJB = false
@@ -63,7 +65,7 @@ enum Defaults {
 
   static func registerAll() {
     var d: [String: Any] = [
-      Keys.provider: provider, Keys.wakePhrase: wakePhrase, Keys.requireWakePhrase: requireWakePhrase,
+      Keys.provider: provider, Keys.wakePhrase: wakePhrase, Keys.requireWakePhrase: requireWakePhrase, Keys.transcribeWithGrok: transcribeWithGrok,
       Keys.jbWebhookURL: jbWebhookURL, Keys.sendNonTrivialToJB: sendNonTrivialToJB, Keys.routeWorkToJB: routeWorkToJB,
       Keys.systemPrompt: systemPrompt,
       Keys.localeID: localeID, Keys.silenceTimeout: silenceTimeout, Keys.includePhoto: includePhoto, Keys.alwaysIncludePhoto: alwaysIncludePhoto, Keys.searchWeb: searchWeb,
@@ -80,6 +82,20 @@ enum Defaults {
     }
     UserDefaults.standard.register(defaults: d)
     migrateLanguageDefault()
+    migrateWakePhraseJarvis()
+  }
+
+  /// v1.1.7: the default wake phrase became "Hey Jarvis". Installs that still have the old default
+  /// ("Hey JB") move over once; a user who picked "Hey JB" from the new picker after this flag is set is left alone.
+  private static func migrateWakePhraseJarvis() {
+    let ud = UserDefaults.standard
+    let flag = "migratedWakeJarvis117"
+    guard !ud.bool(forKey: flag) else { return }
+    let current = (ud.string(forKey: Keys.wakePhrase) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if current.isEmpty || current.compare(WakePhrasePreset.heyJB.phrase, options: .caseInsensitive) == .orderedSame {
+      ud.set(WakePhrasePreset.defaultPhrase, forKey: Keys.wakePhrase)
+    }
+    ud.set(true, forKey: flag)
   }
 
   /// v1.1.3: the default Language became "English + Spanish". Installs that still have the old
@@ -105,6 +121,7 @@ struct AppSettings {
   var provider: AIProvider
   var wakePhrase: String
   var requireWakePhrase: Bool
+  var transcribeWithGrok: Bool
   var jbWebhookURL: String
   var sendNonTrivialToJB: Bool
   var routeWorkToJB: Bool
@@ -132,6 +149,7 @@ struct AppSettings {
       provider: AIProvider(rawValue: d.string(forKey: Keys.provider) ?? "") ?? .xai,
       wakePhrase: d.string(forKey: Keys.wakePhrase) ?? Defaults.wakePhrase,
       requireWakePhrase: d.object(forKey: Keys.requireWakePhrase) == nil ? Defaults.requireWakePhrase : d.bool(forKey: Keys.requireWakePhrase),
+      transcribeWithGrok: d.object(forKey: Keys.transcribeWithGrok) == nil ? Defaults.transcribeWithGrok : d.bool(forKey: Keys.transcribeWithGrok),
       jbWebhookURL: d.string(forKey: Keys.jbWebhookURL) ?? "",
       sendNonTrivialToJB: d.bool(forKey: Keys.sendNonTrivialToJB),
       routeWorkToJB: d.object(forKey: Keys.routeWorkToJB) == nil ? Defaults.routeWorkToJB : d.bool(forKey: Keys.routeWorkToJB),

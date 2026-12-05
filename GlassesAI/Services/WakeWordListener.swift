@@ -10,10 +10,9 @@ import Speech
 ///
 /// SFSpeechRecognizer tasks die after ~1 minute, so the task is silently restarted while idle.
 ///
-/// English + Spanish mode runs TWO recognizers (en-US and es-MX) fed from the same audio tap. The wake
-/// phrase can fire from either; for each question one transcript is chosen with `TranscriptPicker`
-/// (language agreement via NLLanguageRecognizer, then confidence, then length). If the second recognizer
-/// cannot start (iOS limits concurrent recognizers), the listener keeps the working one and reports it.
+/// English + Spanish mode uses ONE recognizer at a time (iPhones can't run two). Wake listening is
+/// en-US and accepts “Hey Jarvis” / “Oye Jarvis” (and “Hey JB” as a backup). After wake, the question
+/// recognizer is switched to es-MX for “Oye …” or kept on en-US for “Hey …”. English is never dropped.
 @MainActor
 final class WakeWordListener: ObservableObject {
   enum Phase: Equatable { case stopped, listening, awake, handoff }
@@ -88,7 +87,14 @@ final class WakeWordListener: ObservableObject {
 
   private let engine = AVAudioEngine()
   private let box = RequestBox()
+  private let questionAudio = QuestionAudio()
+  private var tapConverter: AVAudioConverter?
+  private var tapTargetFormat: AVAudioFormat?
+  private var lastNearMissLog = ""
+  private var lastWakeOpener: WakeOpener = .english
+  private var lastWakeMatchedAs = ""
   private var slots: [Slot] = []
+  private var primaryLocaleID = "en-US"
   private var restartPending = false
   private var matcher = WakeWordMatcher(phrase: "")
   private var config: Config?
@@ -138,21 +144,21 @@ final class WakeWordListener: ObservableObject {
       guard m.isValid else { throw ListenerError.invalidWakePhrase }
     }
 
-    // One recognizer per language. In English + Spanish mode the first that works is the primary;
-    // if the other one isn't available we carry on with the primary alone and say so.
-    let ids = ListeningLanguage.localeIDs(for: config.localeID)
+    // ONE recognizer only. Bilingual wake listening is always en-US; we may switch after the wake phrase.
+    let wakeID = WakeDetection.wakeLocaleID(settingsLocaleID: config.localeID)
     var built: [Slot] = []
-    var unavailable: [String] = []
-    for id in ids {
-      if let rec = SFSpeechRecognizer(locale: Locale(identifier: id)), rec.isAvailable {
-        built.append(Slot(localeID: id, recognizer: rec, onDevice: rec.supportsOnDeviceRecognition && config.requireOnDevice))
-      } else {
-        unavailable.append(id)
-      }
+    var notice: String?
+    if let rec = SFSpeechRecognizer(locale: Locale(identifier: wakeID)), rec.isAvailable {
+      built.append(Slot(localeID: wakeID, recognizer: rec, onDevice: rec.supportsOnDeviceRecognition && config.requireOnDevice))
+    } else if ListeningLanguage.isBilingual(config.localeID),
+              let rec = SFSpeechRecognizer(locale: Locale(identifier: "es-MX")), rec.isAvailable {
+      built.append(Slot(localeID: "es-MX", recognizer: rec, onDevice: rec.supportsOnDeviceRecognition && config.requireOnDevice))
+      notice = "The English recognizer isn't available — listening in Spanish only."
     }
     guard !built.isEmpty else {
-      throw ListenerError.recognizerUnavailable(ids.map { ListeningLanguage.languageName($0) }.joined(separator: " / "))
+      throw ListenerError.recognizerUnavailable(ListeningLanguage.languageName(wakeID))
     }
+    primaryLocaleID = built[0].localeID
 
     let snap = try AudioRoute.configure(allowPhoneFallback: config.allowPhoneFallback)
     routeSummary = snap.summary
@@ -162,11 +168,7 @@ final class WakeWordListener: ObservableObject {
     self.slots = built
     recentErrors = []
     updateSummary()
-    if let missing = unavailable.first, let kept = built.first {
-      onNotice?(ListeningLanguage.fallbackNotice(dropped: missing, kept: kept.localeID))
-    } else {
-      onNotice?(nil)
-    }
+    onNotice?(notice)
 
     try installTapAndStart()
     awakeRestarts = 0
@@ -178,22 +180,66 @@ final class WakeWordListener: ObservableObject {
     phase = .listening
     startMonitor()
     observeAudioNotifications()
-    diag("Listening started: \(recognizerSummary) • mic \(Int(tapSampleRate)) Hz • \(routeSummary)")
+    questionAudio.reset(sampleRate: tapSampleRate)
+    diag("Listening started (one recognizer: \(recognizerSummary)) • mic \(Int(tapSampleRate)) Hz • \(routeSummary)")
   }
 
-  /// (Re)installs the single shared mic tap and starts the engine. Both recognizers read from this tap.
+  /// (Re)installs the single shared mic tap and starts the engine. HFP is often 8 kHz; we upsample to 16 kHz
+  /// mono for Apple's recognizer and keep a native-rate WAV of the question for Grok STT.
   private func installTapAndStart() throws {
     let input = engine.inputNode
     let format = input.outputFormat(forBus: 0)
     guard format.sampleRate > 0, format.channelCount > 0 else { throw ListenerError.noAudioInput }
     input.removeTap(onBus: 0)
-    let box = self.box
-    input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in box.append(buffer) }
     tapSampleRate = format.sampleRate
     tapChannels = format.channelCount
+    let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: max(16_000, format.sampleRate), channels: 1, interleaved: false)
+    tapTargetFormat = target
+    if let target, abs(format.sampleRate - target.sampleRate) > 1 || format.channelCount != 1 {
+      tapConverter = AVAudioConverter(from: format, to: target)
+      diag("Mic format: \(Int(format.sampleRate)) Hz, \(format.channelCount) ch — upsampling to 16 kHz mono for the recognizer")
+    } else {
+      tapConverter = nil
+      diag("Mic format: \(Int(format.sampleRate)) Hz, \(format.channelCount) ch")
+    }
+    let box = self.box
+    let recorder = self.questionAudio
+    let converter = tapConverter
+    let targetFmt = tapTargetFormat
+    input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+      recorder.append(buffer)
+      if let converter, let targetFmt {
+        if let out = Self.convert(buffer, with: converter, to: targetFmt) { box.append(out) }
+      } else {
+        box.append(buffer)
+      }
+    }
+    questionAudio.reset(sampleRate: format.sampleRate)
     engine.prepare()
     try engine.start()
   }
+
+  private static func convert(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter, to format: AVAudioFormat) -> AVAudioPCMBuffer? {
+    let ratio = format.sampleRate / buffer.format.sampleRate
+    let frames = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up) + 16)
+    guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
+    var err: NSError?
+    var supplied = false
+    let status = converter.convert(to: out, error: &err) { _, outStatus in
+      if supplied {
+        outStatus.pointee = .noDataNow
+        return nil
+      }
+      supplied = true
+      outStatus.pointee = .haveData
+      return buffer
+    }
+    if status == .error { return nil }
+    return out.frameLength > 0 ? out : nil
+  }
+
+  /// WAV of the question (includes a few seconds of pre-roll so the wake phrase is in the clip). Nil if too short.
+  func takeQuestionAudio() -> (data: Data, duration: Double)? { questionAudio.takeWAV() }
 
   private var activeSlots: [Slot] { slots.filter { !$0.disabled } }
 
@@ -298,12 +344,17 @@ final class WakeWordListener: ObservableObject {
   }
 
   private func contextualStrings(for slot: Slot, config cfg: Config) -> [String] {
-    var context = [cfg.wakePhrase, "hey jay bee", "hey JV", "hey J B", "JB", "jay bee"] + cfg.startPhrases
+    var context = [
+      cfg.wakePhrase,
+      "Jarvis", "Hey Jarvis", "Oye Jarvis", "Hey Jervis", "Hey Jarvas",
+      "hey jay bee", "hey JV", "hey J B", "JB", "jay bee", "Hey JB", "Oye JB", "Hey Judy",
+      "punch list", "controller", "station", "work order",
+    ] + cfg.startPhrases
     if cfg.mode == .utterance {
-      context += ["controller", "station", "undo", "delete last", "stop punch list", "add issue"]
+      context += ["undo", "delete last", "stop punch list", "add issue"]
     }
     if slot.languageCode == "es" {
-      context += ["oye JB", "ey JB", "hey JB", "jota be", "agregar problema", "añadir problema", "nuevo problema",
+      context += ["oye Jarvis", "oye JB", "ey JB", "hey JB", "jota be", "agregar problema", "añadir problema", "nuevo problema",
                   "listo", "terminado", "cancelar", "deshacer", "controlador", "estación", "dile a JB"]
     }
     return context.filter { !$0.isEmpty }
@@ -438,6 +489,15 @@ final class WakeWordListener: ObservableObject {
   }
 
   private func dropSlot(_ slot: Slot, reason: String) {
+    // English (the wake / primary recognizer) is never dropped — restart it instead.
+    if slot.localeID == primaryLocaleID || activeSlots.count <= 1 {
+      diag("Not dropping the \(ListeningLanguage.languageName(slot.localeID)) recognizer (\(reason)) — it's the primary; restarting it")
+      slot.disabled = false
+      slot.ended = false
+      if phase == .awake { scheduleAwakeRestart(reason: "primary recognizer ended (\(reason))") }
+      else { scheduleRestart() }
+      return
+    }
     slot.disabled = true
     slot.task?.cancel(); slot.task = nil
     updateSummary()
@@ -467,15 +527,20 @@ final class WakeWordListener: ObservableObject {
 
     /// The wake phrase counts if it was heard by ANY recognizer; the question is then the best
     /// remainder among the recognizers that heard it.
-    func wakeRemainder() -> (matched: Bool, text: String, locale: String?) {
+    func wakeRemainder() -> (matched: Bool, text: String, locale: String?, hit: WakeHit?) {
+      let configured = cfg.wakePhrase
+      var hit: WakeHit?
       let matchedCands: [TranscriptCandidate] = candidates.compactMap { c in
-        guard let m = matcher.lastMatch(in: c.text) else { return nil }
+        guard let m = WakeDetection.lastMatch(in: c.text, configuredPhrase: configured) else { return nil }
+        if hit == nil || m.wordIndexAfter >= hit!.wordIndexAfter { hit = m }
         return TranscriptCandidate(localeID: c.localeID, text: m.remainder, confidence: c.confidence)
       }
-      guard !matchedCands.isEmpty else { return (false, "", nil) }
-      // Prefer a recognizer that has words after the wake phrase; the picker handles that.
+      if hit == nil, phase == .listening, cfg.requireWakePhrase {
+        logNearMiss(in: candidates.map(\.text).joined(separator: " "), configured: configured)
+      }
+      guard !matchedCands.isEmpty, let hit else { return (false, "", nil, nil) }
       let picked = pickTranscript(matchedCands)
-      return (true, picked?.text ?? "", picked?.localeID ?? matchedCands.first?.localeID)
+      return (true, picked?.text ?? hit.remainder, picked?.localeID ?? matchedCands.first?.localeID, hit)
     }
     func wholePick() -> TranscriptCandidate? {
       pickTranscript(candidates).map {
@@ -490,7 +555,7 @@ final class WakeWordListener: ObservableObject {
       let w = wakeRemainder()
       if w.matched {
         sourceLocale = w.locale ?? sourceLocale
-        applyCapture(text: w.text, announceWake: false)
+        applyCapture(text: w.text, announceWake: false, hit: w.hit)
       } else if let whole = wholePick(), !whole.text.isEmpty {
         sourceLocale = whole.localeID
         applyCapture(text: whole.text, announceWake: false)
@@ -501,7 +566,7 @@ final class WakeWordListener: ObservableObject {
     if cfg.mode == .utterance && !cfg.requireWakePhrase {
       guard let whole = wholePick(), !whole.text.isEmpty else { return }
       sourceLocale = whole.localeID
-      applyCapture(text: whole.text, announceWake: true)
+      applyCapture(text: whole.text, announceWake: true, hit: nil)
       return
     }
 
@@ -509,7 +574,7 @@ final class WakeWordListener: ObservableObject {
       let w = wakeRemainder()
       if w.matched {
         sourceLocale = w.locale
-        applyCapture(text: w.text, announceWake: true)
+        applyCapture(text: w.text, announceWake: true, hit: w.hit)
       }
       return
     }
@@ -517,14 +582,21 @@ final class WakeWordListener: ObservableObject {
     // Wake phrase not required, normal Q&A: a wake phrase (if said) is stripped, otherwise the whole utterance is the question.
     if cfg.mode == .wakeWord {
       let w = wakeRemainder()
-      if w.matched { sourceLocale = w.locale; applyCapture(text: w.text, announceWake: true); return }
+      if w.matched { sourceLocale = w.locale; applyCapture(text: w.text, announceWake: true, hit: w.hit); return }
       guard let whole = wholePick(), !whole.text.isEmpty else { return }
       sourceLocale = whole.localeID
-      applyCapture(text: whole.text, announceWake: true)
+      applyCapture(text: whole.text, announceWake: true, hit: nil)
     }
   }
 
-  private func applyCapture(text: String, announceWake: Bool) {
+  private func logNearMiss(in transcript: String, configured: String) {
+    guard let miss = WakeDetection.nearMiss(in: transcript, configuredPhrase: configured) else { return }
+    if miss.logText == lastNearMissLog { return }
+    lastNearMissLog = miss.logText
+    diag("Almost-wake: \(miss.logText)")
+  }
+
+  private func applyCapture(text: String, announceWake: Bool, hit: WakeHit?) {
     switch phase {
     case .listening:
       phase = .awake
@@ -534,17 +606,47 @@ final class WakeWordListener: ObservableObject {
       awakeRestarts = 0
       awakeRestartPending = false
       wakeConsumed = false
+      lastWakeOpener = hit?.opener ?? .english
+      lastWakeMatchedAs = hit?.matchedAs ?? ""
+      questionAudio.markWake()
       let heard = sourceLocale.map(ListeningLanguage.languageName) ?? "?"
-      diag("Wake phrase heard by the \(heard) recognizer" + (text.isEmpty ? " (no words after it yet)" : ", already heard: “\(text.prefix(60))”"))
+      let how = hit.map { "matched “\($0.matchedAs)” as \($0.against), \($0.opener.rawValue) opener" } ?? "wake"
+      diag("Wake phrase heard by the \(heard) recognizer (\(how))" + (text.isEmpty ? " (no words after it yet)" : ", already heard: “\(text.prefix(60))”"))
       if announceWake { onWake?() }
+      if let cfg = config {
+        let qLocale = WakeDetection.questionLocaleID(settingsLocaleID: cfg.localeID, opener: lastWakeOpener)
+        if qLocale != slots.first?.localeID {
+          switchRecognizer(to: qLocale, reason: "opener is \(lastWakeOpener.rawValue)")
+        }
+      }
     case .awake:
-      if text != currentQuestion {
-        currentQuestion = text
+      let kept = QuestionQuality.prefer(current: currentQuestion, incoming: text)
+      if kept != currentQuestion {
+        currentQuestion = kept
         lastChange = Date()
+      } else if text != currentQuestion, text.count < currentQuestion.count {
+        diag("Kept the longer question (“\(currentQuestion.prefix(60))”) instead of a shorter partial (“\(text.prefix(40))”)")
       }
     default:
       break
     }
+  }
+
+  /// Swap the single running recognizer to a new locale (e.g. en-US → es-MX after “Oye Jarvis”). Engine and tap stay up.
+  private func switchRecognizer(to localeID: String, reason: String) {
+    if slots.first?.localeID == localeID { return }
+    guard let rec = SFSpeechRecognizer(locale: Locale(identifier: localeID)), rec.isAvailable else {
+      diag("Couldn't switch to \(ListeningLanguage.languageName(localeID)) (\(reason)) — staying on \(slots.first.map { ListeningLanguage.languageName($0.localeID) } ?? "?")")
+      return
+    }
+    let onDevice = rec.supportsOnDeviceRecognition && (config?.requireOnDevice ?? true)
+    cancelTasks()
+    slots = [Slot(localeID: localeID, recognizer: rec, onDevice: onDevice)]
+    updateSummary()
+    wakeConsumed = true
+    lastChange = Date()
+    beginRecognitionTask()
+    diag("Switched to the \(ListeningLanguage.languageName(localeID)) recognizer — \(reason)")
   }
 
   // MARK: - Silence monitor

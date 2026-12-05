@@ -6,6 +6,7 @@ struct SettingsView: View {
 
   @AppStorage(Keys.provider) private var providerRaw = Defaults.provider
   @AppStorage(Keys.wakePhrase) private var wakePhrase = Defaults.wakePhrase
+  @AppStorage(Keys.transcribeWithGrok) private var transcribeWithGrok = Defaults.transcribeWithGrok
   @AppStorage(Keys.requireWakePhrase) private var requireWakePhrase = Defaults.requireWakePhrase
   @AppStorage(Keys.systemPrompt) private var systemPrompt = Defaults.systemPrompt
   @AppStorage(Keys.localeID) private var localeID = Defaults.localeID
@@ -54,17 +55,25 @@ struct SettingsView: View {
 
         Section("Wake word") {
           Toggle("Require wake phrase", isOn: $requireWakePhrase)
-          TextField("Wake phrase", text: $wakePhrase)
-            .textInputAutocapitalization(.never).autocorrectionDisabled()
-          Text("When this is on (the default), both Q&A and punch-list listening only act on utterances that start with the phrase — for example “Hey JB, what’s leaking?” or “Hey JB, add issue station 3 leaking.” Typed notes do not need it. Matching is fuzzy, so “hey jay bee”, “hey JV” and “a JB” still count. Turn it off to act on every utterance.")
+          Picker("Wake phrase", selection: wakePresetBinding) {
+            ForEach(WakePhrasePreset.allCases) { Text($0.label).tag($0) }
+          }
+          if WakePhrasePreset.of(stored: wakePhrase) == .custom {
+            TextField("Custom wake phrase", text: $wakePhrase)
+              .textInputAutocapitalization(.never).autocorrectionDisabled()
+          }
+          Text("When this is on (the default), both Q&A and punch-list listening only act after you say the phrase — for example “Hey Jarvis, what’s leaking?” or “Oye Jarvis, agrega un problema.” Typed notes do not need it. “Hey Jarvis” is the default (a real word, same in Spanish). “Hey JB” and “Oye JB” still work as a backup, including mis-hearings like “hey judy” or “hey jervis”. “Tell JB …” / “Ask JB …” is unchanged. Turn the phrase off to act on every utterance.")
             .font(.footnote).foregroundStyle(.secondary)
           Picker("Language", selection: $localeID) {
             ForEach(ListeningLanguage.options, id: \.id) { Text($0.label).tag($0.id) }
           }
           if ListeningLanguage.isBilingual(localeID) {
-            Text("Listens in English and Spanish at the same time (two recognizers) and answers in the language you spoke. If your iPhone can't run both, it falls back to English and says so on the main screen.")
+            Text("Uses one recognizer at a time (iPhones can't run two). It listens for “Hey Jarvis” or “Oye Jarvis” in English, then switches to English or Spanish for the question. English is the primary and is never dropped.")
               .font(.footnote).foregroundStyle(.secondary)
           }
+          Toggle("Transcribe the question with Grok", isOn: $transcribeWithGrok)
+          Text("After you finish speaking, the question audio is sent to Grok Speech-to-Text (about $0.10/hour, roughly $0.0003 per question) using your xAI key. If that fails, the on-device recognizer is used. This is much more accurate over the glasses microphone.")
+            .font(.footnote).foregroundStyle(.secondary)
           VStack(alignment: .leading) {
             Text("End of question after \(silenceTimeout, specifier: "%.1f") s of silence")
             Slider(value: $silenceTimeout, in: 0.8...4.0, step: 0.1)
@@ -133,7 +142,7 @@ struct SettingsView: View {
             Text("Auto-stop after \(punchListAutoStopMinutes) minutes")
             Slider(value: punchAutoStop, in: 5...120, step: 5)
           }
-          Text("During a punch list the screen may lock; listening stays on through the audio background mode. Each spoken note is saved on this phone (photo, controller, station, description). “Done / Send” or “Hey JB, done” can upload a finished list to your JB inbox; the local copy stays on the phone.")
+          Text("During a punch list the screen may lock; listening stays on through the audio background mode. Each spoken note is saved on this phone (photo, controller, station, description). “Done / Send” or “Hey Jarvis, done” can upload a finished list to your JB inbox; the local copy stays on the phone.")
             .font(.footnote).foregroundStyle(.secondary)
         }
 

@@ -139,7 +139,8 @@ Apple's speech recognizer dies after about a minute; the app restarts it automat
   only act on utterances that start with the wake phrase; typed notes do not need it. The mic is
   turned off while the AI thinks/speaks, so it never hears itself.
 - **English + Spanish (v1.1.3)**: Settings → Language → “English + Spanish” (the default) runs two recognizers (en-US and
-  es-MX) off the same mic tap. “Hey JB” can fire from either (also “oye JB”, “ey jota be”, “hey yei bi”). Per question the
+  en-US, one recognizer at a time). “Hey Jarvis” (default) or “Oye Jarvis” wakes it — “Oye …” then switches to Spanish
+  for the question; “Hey JB” / “Oye JB” still work as a backup. Per question the
   app picks one transcript: the one whose detected language (NLLanguageRecognizer) matches its recognizer, then higher
   confidence, then longer. If iOS won't run the second recognizer it keeps the first and says so in the status line. The
   AI answers in the language you spoke and Grok TTS / the iPhone voice speak it in that language. Spanish commands:
@@ -157,6 +158,26 @@ Apple's speech recognizer dies after about a minute; the app restarts it automat
   Settings → “Always include a photo” is on: start stream → first frame (≤ 4 s) → stop stream → AI → listen again.
   Stream errors (“Critical error, the stream should end”) are logged (🔎) and never shown as a modal alert.
   A rejected API key shows “xAI key rejected - paste a new key in Settings” and is spoken once.
+- **v1.1.7**
+  - **Wake phrase**: default is **Hey Jarvis** (a real dictionary word, same in Spanish). “Oye Jarvis” means a Spanish
+    question. “Hey JB” and mis-hearings (“hey judy”, “hey jervis”, “hey travis” + a question, “baby …” at the start)
+    still work as a backup. Settings offers Hey Jarvis, Hey JB, JB listen, or a custom phrase. Almost-matches are logged
+    with a similarity score (🔎) so variants can be tuned. “Tell JB” / “Ask JB” routing is unchanged.
+  - **One recognizer**: iPhones can't run English and Spanish recognizers at once. Wake listening is en-US; after wake
+    the app switches to one language for the question. English is never dropped.
+  - **Better transcripts**: “Hey Judy what do you see” becomes “what do you see”. A later shorter partial can't replace a
+    longer question. If the question has fewer than two real words, the app says “Sorry, I didn't catch that” and keeps
+    listening (Grok is not called). After silence, the question audio is sent to **Grok Speech-to-Text**
+    (`grok-voice-transcribe-2.0`, **$0.10/hour** ≈ $0.0003 per question) with the existing xAI key; Apple's recognizer is
+    the fallback. HFP audio (often 8 kHz) is upsampled to 16 kHz mono for Apple and sent as a WAV to Grok.
+  - **Capacity errors**: a “model at capacity / priority processing” or HTTP 429/503 is retried twice (1.5 s, 4 s), then
+    once on `grok-4-fast` if the current model isn't already a fast SKU. The spoken line is “Grok is busy right now, try
+    again in a minute.” Credit is only mentioned on a real billing/quota message. URLs are never read aloud.
+  - **Camera**: 0.4 s settle after the mic stops, 5 s capture cap, one stream retry, blank/black first frames are skipped,
+    and the exact rejection reason is logged.
+  - **Audio route**: `allowBluetoothA2DP` and `defaultToSpeaker` (while the glasses are connected) are gone. The HFP route
+    is re-asserted after the camera and before every chime/TTS, and a 🔎 line records the output route. If output is the
+    phone speaker while the glasses are connected, the app fixes the route first.
 - **v1.1.6**
   - **Web + X search**: with Settings → “Search the web when needed” on (default), Grok questions go to
     `POST /v1/responses` with the server-side tools `web_search` and `x_search`; the model decides whether to search.
@@ -210,7 +231,7 @@ Verified (against Meta's official sources):
   `external-accessory` + `com.meta.ar.wearable` for the Classic path, Hotspot/wifi-info entitlements for the Wi-Fi path).
 - Pure logic (wake word matching, request/response JSON, text cleanup, history, punch-list commands, controller/station
   extraction, current-controller context, CSV/JSON/zip export, add/undo persistence, TTS chunking,
-  Hey JB matching, Send-to-JB config/intents/replies, site/done commands) has **147** passing unit tests (`swift test`).
+  Hey JB matching, Send-to-JB config/intents/replies, site/done commands) has **162** passing unit tests (`swift test`).
 - All Swift files parse (`swiftc -parse`) with Swift 6.1.
 
 **NOT verified (no Mac/iPhone/glasses here, Apple frameworks can't be compiled on Linux):**

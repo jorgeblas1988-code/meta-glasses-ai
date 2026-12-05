@@ -38,9 +38,9 @@ final class FrameCheckTests: XCTestCase {
   }
   func testBlackAndFlatFramesRejected() {
     let now = ended.addingTimeInterval(1.5)
-    if case .blank = FrameCheck.evaluate(frame: frame(at: 1), questionEndedAt: ended, now: now, stats: PixelStats(mean: 1, stdDev: 0.4)) {} else { XCTFail() }
-    if case .blank = FrameCheck.evaluate(frame: frame(at: 1), questionEndedAt: ended, now: now, stats: PixelStats(mean: 200, stdDev: 0.9)) {} else { XCTFail() }
-    if case .blank = FrameCheck.evaluate(frame: frame(at: 1), questionEndedAt: ended, now: now, stats: PixelStats(mean: 3, stdDev: 5)) {} else { XCTFail("dark but varied below the black floor") }
+    if case .blank = FrameCheck.evaluate(frame: frame(at: 1), questionEndedAt: ended, now: now, stats: PixelStats(mean: 1, stdDev: 0.4)) {} else { XCTFail("flat black") }
+    if case .blank = FrameCheck.evaluate(frame: frame(at: 1), questionEndedAt: ended, now: now, stats: PixelStats(mean: 250, stdDev: 0.4)) {} else { XCTFail("flat white") }
+    XCTAssertEqual(FrameCheck.evaluate(frame: frame(at: 1), questionEndedAt: ended, now: now, stats: PixelStats(mean: 3, stdDev: 5)), .ok, "a dark but textured frame is a real photo")
     XCTAssertEqual(FrameCheck.evaluate(frame: frame(at: 1), questionEndedAt: ended, now: now, stats: PixelStats(mean: 25, stdDev: 12)), .ok, "a dim room is still a real photo")
   }
   func testJPEGMagic() {

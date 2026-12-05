@@ -74,7 +74,7 @@ final class AssistantCoordinator: ObservableObject {
   let store = PunchListRepository()
   let jb = JBClient.shared
   private let speaker = Speaker()
-  private let client = ChatClient()
+  private var client = ChatClient()
   private var history = ConversationHistory()
   private var settings = AppSettings.load()
   private var captureStarted = false
@@ -110,6 +110,7 @@ final class AssistantCoordinator: ObservableObject {
       self.listenerNotice = msg
     }
     jb.onReplies = { [weak self] items in self?.jbRepliesArrived(items) }
+    client.onDiagnostic = { [weak self] msg in self?.note(msg) }
     observeAudioSession()
     reloadLists()
     jb.startPollingIfNeeded()
@@ -387,7 +388,10 @@ final class AssistantCoordinator: ObservableObject {
     // question is captured first with the mic untouched. The photo (if wanted) is taken after the question ends.
     note("🔎 Wake heard — capturing the question (camera stays off while listening)")
     state = .heardWake
-    if settings.playEarcon { Earcon.playListening() }
+    if settings.playEarcon {
+      logAudioRoute("listening chime")
+      Earcon.playListening()
+    }
   }
 
   private func wakeCancelled() {
@@ -400,26 +404,63 @@ final class AssistantCoordinator: ObservableObject {
     state = .listening
   }
 
-  private func questionHeard(_ question: String) {
+  private func questionHeard(_ raw: String) {
     questionEndedAt = Date()
-    note("🔎 Question captured (\(question.count) characters) — pausing the mic to answer")
+    let audio = listener.takeQuestionAudio()
     beginKeepAlive("answering")
     listener.stop(reason: "question captured, answering (it listens again afterwards)")
+    sessionTask = Task { await self.finalizeAndHandle(raw, audio: audio) }
+  }
+
+  /// Strips the wake phrase, optionally re-transcribes with Grok STT, and drops questions that are too short or garbled.
+  private func finalizeAndHandle(_ raw: String, audio: (data: Data, duration: Double)?) async {
+    settings = AppSettings.load()
+    var question = WakeDetection.strip(raw, configuredPhrase: settings.wakePhrase)
+    if let audio, settings.transcribeWithGrok,
+       let key = KeychainStore.get(account: AIProvider.xai.keychainAccount), !key.isEmpty {
+      note(String(format: "🔎 Transcribing %.1f s of question audio with Grok STT…", audio.duration))
+      let lang = lastQuestionLanguage ?? ListeningLanguage.languageCode(of: settings.localeID)
+      if let result = await GrokSTT.transcribe(wav: audio.data, language: lang, apiKey: key) {
+        let stripped = WakeDetection.strip(result.text, configuredPhrase: settings.wakePhrase)
+        note("🔎 Grok STT: \(GrokTranscription.costSummary(duration: result.duration > 0 ? result.duration : audio.duration)) — “\(stripped.prefix(80))”")
+        if !QuestionQuality.isTooShort(stripped) {
+          question = stripped
+        } else if QuestionQuality.isTooShort(question) {
+          question = stripped
+        } else {
+          note("🔎 Grok STT was too short — keeping the on-device transcript")
+        }
+      } else {
+        note("🔎 Grok STT failed or timed out — using the on-device transcript")
+      }
+    }
+    question = question.trimmingCharacters(in: .whitespacesAndNewlines)
+    note("🔎 Question captured (\(question.count) characters): “\(question.prefix(80))”")
+
+    if !punchListActive, QuestionQuality.isTooShort(question) {
+      let line = QuestionQuality.didntCatchLine(language: detectLanguage(question) ?? lastQuestionLanguage)
+      note("🔎 Question too short or garbled (“\(question)”) — not sending to Grok")
+      lastQuestion = question
+      lastAnswer = line
+      await speakAndResume(line)
+      return
+    }
+
     if punchListActive {
-      sessionTask = Task { await handlePunchUtterance(question) }
+      await handlePunchUtterance(question)
       return
     }
     if let msg = AssistantIntent.tellJBText(from: question) {
-      sessionTask = Task { await sendToJBAndResume(msg.isEmpty ? question : msg) }
+      await sendToJBAndResume(msg.isEmpty ? question : msg)
       return
     }
     let command = PunchCommandParser.classify(question)
     if case .start(let title) = command {
       resumeWakeWordAfterPunch = true
-      sessionTask = Task { await beginPunchList(title: title) }
+      await beginPunchList(title: title)
       return
     }
-    sessionTask = Task { await answer(question: question) }
+    await answer(question: question)
   }
 
   private func answer(question originalQuestion: String) async {
@@ -546,8 +587,23 @@ final class AssistantCoordinator: ObservableObject {
       await speakAndResume(answer)
     } catch {
       if await handleKeyRejection(error, provider: cfg.provider) { return }
-      note("Error: \(error.localizedDescription)")
-      lastAnswer = error.localizedDescription
+      if let e = error as? ChatClientError, case .busy = e {
+        let line = APIBusy.busyLine(language: lastQuestionLanguage)
+        note("🔎 \(cfg.provider.shortName) is at capacity after retries — \(line)")
+        lastAnswer = line
+        await speakAndResume(line)
+        return
+      }
+      if let e = error as? ChatClientError, case .credit = e {
+        let line = APIBusy.creditLine(language: lastQuestionLanguage)
+        note("🔎 \(cfg.provider.shortName) billing/credit error — \(line)")
+        lastAnswer = line
+        await speakAndResume(line)
+        return
+      }
+      let cleaned = APIBusy.stripURLs(error.localizedDescription)
+      note("Error: \(cleaned)")
+      lastAnswer = cleaned
       await speakAndResume("Sorry, I couldn't get an answer. \(shortSpokenError(error))")
     }
   }
@@ -582,8 +638,11 @@ final class AssistantCoordinator: ObservableObject {
       return (nil, .noFrame, "")
     }
     let t0 = Date()
-    note("🔎 Camera: grabbing a fresh photo (\(reason)), mic paused")
-    let frame = await glasses.capturePhoto(totalTimeout: 3.0)
+    note("🔎 Camera: mic just stopped, waiting 0.4 s for the Bluetooth link to settle before opening the stream")
+    try? await Task.sleep(nanoseconds: 400_000_000)
+    note("🔎 Camera: grabbing a fresh photo (\(reason)), mic paused, up to 5 s (one retry if needed)")
+    let frame = await glasses.capturePhoto(totalTimeout: 5.0)
+    _ = try? AudioRoute.reassert(allowPhoneFallback: settings.allowPhoneMic, reason: "after camera stream")
     let now = Date()
     let stats = frame.flatMap { FramePixels.stats(of: $0.jpeg) }
     let verdict = FrameCheck.evaluate(frame: frame, questionEndedAt: notBefore, now: now, stats: stats)
@@ -606,7 +665,8 @@ final class AssistantCoordinator: ObservableObject {
       case .missingKey: return "The API key is missing."
       case .http(let s, _) where s == 401 || s == 403: return "The API key was rejected."
       case .http(let s, _) where s == 404: return "Check the model name in settings."
-      case .http(let s, _) where s == 429: return "The account may be out of credit."
+      case .busy: return APIBusy.busyLine(language: lastQuestionLanguage)
+      case .credit: return APIBusy.creditLine(language: lastQuestionLanguage)
       case .network: return "I couldn't reach the internet."
       default: break
       }
@@ -627,10 +687,20 @@ final class AssistantCoordinator: ObservableObject {
     await startListening(mode: punchListActive ? .utterance : .wakeWord)
   }
 
+  private func logAudioRoute(_ why: String) {
+    let snap = AudioRoute.prepareForPlayback(allowPhoneFallback: settings.allowPhoneMic)
+    note("🔎 Audio out for \(why): \(snap.summary)")
+    if snap.reroutedFromSpeaker {
+      note("🔎 Audio was going to the phone speaker — rerouted to the glasses")
+    } else if snap.outputIsPhoneSpeaker {
+      note("🔎 Audio out is the phone speaker (the glasses aren't in the output route)")
+    }
+  }
+
   private func speak(_ text: String) async {
     if audioInterrupted { return }
     state = .speaking
-    do { try AudioRoute.configure(allowPhoneFallback: settings.allowPhoneMic) } catch { note(error.localizedDescription) }
+    logAudioRoute("TTS")
     let xaiKey = KeychainStore.get(account: AIProvider.xai.keychainAccount)
     // Speak each reply in the language it is written in (Grok TTS `language` + iPhone voice fallback).
     let language = detectLanguage(text) ?? lastQuestionLanguage
@@ -1182,7 +1252,7 @@ final class AssistantCoordinator: ObservableObject {
       let item = queuedReplies.removeFirst()
       note("JB reply: \(item.text)")
       lastAnswer = "JB: \(item.text)"
-      do { try AudioRoute.configure(allowPhoneFallback: settings.allowPhoneMic) } catch { note(error.localizedDescription) }
+      logAudioRoute("JB reply tone")
       state = .speaking
       Earcon.playReply()
       try? await Task.sleep(nanoseconds: 650_000_000)

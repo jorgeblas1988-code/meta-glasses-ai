@@ -222,10 +222,17 @@ final class GlassesManager: ObservableObject {
 
   /// Start stream → first frame → stop stream, all within `totalTimeout` seconds (a failure never delays the
   /// answer by much more than that). Mic / speech recognition must be stopped by the caller.
-  func capturePhoto(totalTimeout: TimeInterval = 3.0) async -> CapturedFrame? {
+  func capturePhoto(totalTimeout: TimeInterval = 5.0) async -> CapturedFrame? {
+    if let frame = await captureOnce(totalTimeout: totalTimeout) { return frame }
+    diag("Camera: first attempt had no usable frame — retrying the stream once")
+    try? await Task.sleep(nanoseconds: 350_000_000)
+    return await captureOnce(totalTimeout: totalTimeout)
+  }
+
+  private func captureOnce(totalTimeout: TimeInterval) async -> CapturedFrame? {
     let started = Date()
-    await beginCapture(sessionTimeout: min(2.0, totalTimeout))
-    let remaining = max(0.5, totalTimeout - Date().timeIntervalSince(started))
+    await beginCapture(sessionTimeout: min(3.0, totalTimeout))
+    let remaining = max(0.8, totalTimeout - Date().timeIntervalSince(started))
     return await endCapture(waitForFirstFrame: remaining)
   }
 
@@ -271,7 +278,12 @@ final class GlassesManager: ObservableObject {
     stream.videoFramePublisher.listen { frame in
       guard frames.shouldConvertNow() else { return }
       guard let image = frame.makeUIImage() else { return }
-      if let data = image.jpegData(compressionQuality: 0.75) { frames.store(data, preview: image) }
+      if let data = image.jpegData(compressionQuality: 0.75) {
+        // Skip true black / flat frames and keep waiting for a real one (first frames after the stream starts are often black).
+        if data.count < FrameCheck.minBytes || !FrameCheck.looksLikeJPEG(data) { return }
+        if let stats = FramePixels.stats(of: data), FrameCheck.isUnusable(stats) { return }
+        frames.store(data, preview: image)
+      }
     }.store(in: streamTokens)
 
     stream.errorPublisher.listen { [weak self] error in
