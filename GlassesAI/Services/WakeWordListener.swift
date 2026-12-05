@@ -558,7 +558,7 @@ final class WakeWordListener: ObservableObject {
         applyCapture(text: w.text, announceWake: false, hit: w.hit)
       } else if let whole = wholePick(), !whole.text.isEmpty {
         sourceLocale = whole.localeID
-        applyCapture(text: whole.text, announceWake: false)
+        applyCapture(text: whole.text, announceWake: false, hit: nil)
       }
       return
     }

@@ -37,6 +37,14 @@ struct SettingsView: View {
     )
   }
 
+
+  private var wakePresetBinding: Binding<WakePhrasePreset> {
+    Binding(
+      get: { WakePhrasePreset.of(stored: wakePhrase) },
+      set: { if $0 != .custom { wakePhrase = $0.phrase } }
+    )
+  }
+
   var body: some View {
     NavigationStack {
       Form {
