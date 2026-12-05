@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SettingsView: View {
   @Environment(\.dismiss) private var dismiss
+  @EnvironmentObject var assistant: AssistantCoordinator
 
   @AppStorage(Keys.provider) private var providerRaw = Defaults.provider
   @AppStorage(Keys.wakePhrase) private var wakePhrase = Defaults.wakePhrase
@@ -31,6 +32,8 @@ struct SettingsView: View {
   @State private var showJBQRScanner = false
   @State private var pendingJBQRCode: String?
   @State private var jbScannerError: String?
+  @State private var showWakeTrainer = false
+  @State private var learnedNames: [String] = []
 
   private var punchAutoStop: Binding<Double> {
     Binding(
@@ -59,9 +62,39 @@ struct SettingsView: View {
   }
 
   private func applyWakeChoice(_ next: WakePhraseChoice) {
+    let presetChanged = wakePhrasePresetRaw != next.preset.rawValue
     wakePhrasePresetRaw = next.preset.rawValue
     wakePhrase = next.phrase
     customWakePhrase = next.customPhrase
+    // Switching presets (or leaving Custom) drops names that no longer match.
+    // Editing the custom text does not wipe mid-keystroke; names stay tied to the trained phrase.
+    if presetChanged {
+      let bank = LearnedWakeAliasStore.load()
+      if !bank.phrase.isEmpty, !bank.phraseMatches(next.phrase) {
+        LearnedWakeAliasStore.clear()
+      }
+    }
+    refreshLearned()
+  }
+
+  private func refreshLearned() {
+    learnedNames = LearnedWakeAliasStore.names(for: wakePhrase)
+  }
+
+  private func removeLearned(_ name: String) {
+    let bank = LearnedWakeAliasStore.load()
+    LearnedWakeAliasStore.save(bank.removing(name))
+    refreshLearned()
+  }
+
+  private func resetLearned() {
+    LearnedWakeAliasStore.clear()
+    refreshLearned()
+  }
+
+  private func saveLearned(_ names: [String]) {
+    LearnedWakeAliasStore.save(WakeAliasBank(phrase: wakePhrase, names: names))
+    refreshLearned()
   }
 
   var body: some View {
@@ -92,8 +125,24 @@ struct SettingsView: View {
               Text("Type a custom wake phrase before listening can start.")
                 .font(.footnote).foregroundStyle(.secondary)
             }
+            Button("Train wake phrase") { showWakeTrainer = true }
+              .disabled(!wakeChoice.canStartListening)
+            if learnedNames.isEmpty {
+              Text("Apple often hears a custom name as something else (for example “Ozzy” as “Elsie” or “Kelsey”). Train the phrase over the glasses mic so those spellings wake the app.")
+                .font(.footnote).foregroundStyle(.secondary)
+            } else {
+              ForEach(learnedNames, id: \.self) { name in
+                HStack {
+                  Text(name)
+                  Spacer()
+                  Button("Remove", role: .destructive) { removeLearned(name) }
+                    .font(.footnote)
+                }
+              }
+              Button("Reset learned names", role: .destructive) { resetLearned() }
+            }
           }
-          Text("When this is on (the default), both Q&A and punch-list listening only act after you say the phrase — for example “Hey Jarvis, what’s leaking?” or “Oye Jarvis, agrega un problema.” Typed notes do not need it. “Hey Jarvis” is the default (a real word, same in Spanish). “Hey JB” and “Oye JB” still work as a backup, including mis-hearings like “hey judy” or “hey jervis”. Pick Custom to type your own phrase; it stays selected even if the text matches a built-in name. Start listening before you lock the phone; Low Power Mode can still pause background listening. “Tell JB …” / “Ask JB …” is unchanged. Turn the phrase off to act on every utterance.")
+          Text("When this is on (the default), both Q&A and punch-list listening only act after you say the phrase — for example “Hey Jarvis, what’s leaking?” or “Oye Jarvis, agrega un problema.” Typed notes do not need it. “Hey Jarvis” is the default (a real word, same in Spanish). “Hey JB” and “Oye JB” still work as a backup, including mis-hearings like “hey judy” or “hey jervis”. Pick Custom to type your own phrase; it stays selected even if the text matches a built-in name. After you type a custom phrase, use Train wake phrase (3–5 times, glasses mic if connected) so Apple’s mis-hearings become aliases. Changing or retraining the phrase replaces them. Start listening before you lock the phone; Low Power Mode can still pause background listening. “Tell JB …” / “Ask JB …” is unchanged. Turn the phrase off to act on every utterance.")
             .font(.footnote).foregroundStyle(.secondary)
           Picker("Language", selection: $localeID) {
             ForEach(ListeningLanguage.options, id: \.id) { Text($0.label).tag($0.id) }
@@ -198,7 +247,19 @@ struct SettingsView: View {
       }
       .navigationTitle("Settings")
       .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-      .onAppear { Defaults.seedWakePhrasePresetIfNeeded() }
+      .onAppear {
+        Defaults.seedWakePhrasePresetIfNeeded()
+        refreshLearned()
+      }
+      .sheet(isPresented: $showWakeTrainer) {
+        WakeTrainingView(
+          phrase: wakePhrase,
+          requireOnDevice: requireOnDevice,
+          allowPhoneFallback: allowPhoneFallback,
+          onSaved: saveLearned
+        )
+        .environmentObject(assistant)
+      }
     }
     .fullScreenCover(isPresented: $showJBQRScanner) {
         NavigationStack {

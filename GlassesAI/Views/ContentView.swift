@@ -33,7 +33,7 @@ struct ContentView: View {
           Button { showSettings = true } label: { Image(systemName: "gearshape") }
         }
       }
-      .sheet(isPresented: $showSettings) { SettingsView() }
+      .sheet(isPresented: $showSettings) { SettingsView().environmentObject(assistant) }
       .sheet(isPresented: $showPunchLists) { PunchListsView() }
       .sheet(isPresented: Binding(get: { assistant.shareURL != nil }, set: { if !$0 { assistant.shareURL = nil } })) {
         if let url = assistant.shareURL { ActivityShareView(items: [url]) }

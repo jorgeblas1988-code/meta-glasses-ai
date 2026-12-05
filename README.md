@@ -158,6 +158,26 @@ Apple's speech recognizer dies after about a minute; the app restarts it automat
   Settings → “Always include a photo” is on: start stream → first frame (≤ 4 s) → stop stream → AI → listen again.
   Stream errors (“Critical error, the stream should end”) are logged (🔎) and never shown as a modal alert.
   A rejected API key shows “xAI key rejected - paste a new key in Settings” and is spoken once.
+- **v1.1.10**
+  - **Scoring**: a bare “Hey” no longer wins over “Hey Elsie”. The scorer always
+    uses the opener plus the following 1–2 words, and the name part dominates;
+    the log shows the actual best window.
+  - **Train wake phrase**: Settings, under the custom phrase, prompts you to say
+    it 3–5 times on the current mic (glasses if connected). Distinct name-parts
+    Apple writes (for example Elsie, Kelsey for Ozzy) are stored as removable
+    learned aliases, with a Reset button. They match exactly or near-exactly at
+    high priority, and are added to the recognizer’s contextual strings.
+    Retraining or changing the phrase replaces them.
+  - **Phonetics**: a vowel/consonant-skeleton comparison gives two-syllable
+    “-ee” names a reasonable log score, still below the auto-wake threshold so
+    “Hey Lucy” does not fire on its own — training is the real fix.
+  - **Grok STT fallback**: if hey/oye is followed by a word that does not match
+    and nothing wakes within 1.5 s, that clip is sent to Grok STT in the
+    foreground or when locked (still capped at 5 minutes/day). The log records
+    why it fired or was skipped. (In v1.1.9 this only ran when the app was
+    inactive, so an unlocked test never sent the clip.)
+  - The command after the wake in the same utterance is kept (“Hey Elsie what
+    do you see” wakes and asks “what do you see”).
 - **v1.1.9**
   - **Custom wake phrases** get the same kind of fuzzy matching as the built-ins: generated
     spellings, known variants for names like Ozzy (ozzie, aussie, osi, oz e…), phonetic

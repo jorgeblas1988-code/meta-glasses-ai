@@ -47,11 +47,20 @@ public enum WakeVariants {
   }
 
   /// Strings to bias `SFSpeechRecognitionRequest.contextualStrings` (and Grok STT keyterms).
-  public static func contextualStrings(for configured: String) -> [String] {
+  public static func contextualStrings(for configured: String, learnedNames: [String] = []) -> [String] {
     var out = phrases(for: configured)
     let parts = openerAndTail(configured)
     if !parts.tailDisplay.isEmpty { out.append(parts.tailDisplay) }
     for t in tailVariants(parts.tail) { out.append(t) }
+    for name in learnedNames {
+      let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !n.isEmpty else { continue }
+      out.append(n)
+      if !parts.opener.isEmpty {
+        out.append("Hey \(n)")
+        out.append("Oye \(n)")
+      }
+    }
     var seen = Set<String>()
     return out.filter { seen.insert($0.lowercased()).inserted && !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
   }
@@ -103,10 +112,57 @@ public enum WakeVariants {
        h.count >= 3, t.count >= 3, WakeDetection.similarity(h, t) >= 0.4 {
       best = max(best, 0.84)
     }
-    // Split / merged: "oze" vs "ozzy", "oz e" already normalized into "oze".
-    let compactH = h, compactT = t
-    if compactH == compactT { best = max(best, 1) }
+    // Two-syllable names that end in an "-ee" sound (Ozzy, Elsie, Kelsey). Boosts the
+    // log score so the name window is chosen, but stays below matchThreshold — learned
+    // aliases are what actually wake these mis-hearings.
+    best = max(best, eeSkeletonScore(heard: h, target: t))
+    if h == t { best = max(best, 1) }
     return best
+  }
+
+  /// Count of vowel groups (y counts as a vowel). "ozzy" and "elsie" and "kelsey" are 2.
+  public static func vowelGroupCount(_ word: String) -> Int {
+    let vowels = Set("aeiouy")
+    var count = 0
+    var inVowel = false
+    for ch in WakeWordMatcher.normalize(word) {
+      if vowels.contains(ch) {
+        if !inVowel { count += 1; inVowel = true }
+      } else {
+        inVowel = false
+      }
+    }
+    return count
+  }
+
+  public static func endsWithEESound(_ word: String) -> Bool {
+    let n = WakeWordMatcher.normalize(word)
+    return n.hasSuffix("y") || n.hasSuffix("i") || n.hasSuffix("ie") || n.hasSuffix("ee") || n.hasSuffix("ey")
+  }
+
+  public static func consonantSkeleton(_ word: String) -> String {
+    let vowels = Set("aeiouy")
+    var out: [Character] = []
+    for ch in WakeWordMatcher.normalize(word) where !vowels.contains(ch) {
+      if out.last != ch { out.append(ch) }
+    }
+    return String(out)
+  }
+
+  /// Capped below the wake threshold so "Hey Lucy" / "Hey Easy" do not auto-wake "Hey Ozzy".
+  public static let eeSkeletonCap: Double = 0.62
+
+  public static func eeSkeletonScore(heard: String, target: String) -> Double {
+    let h = WakeWordMatcher.normalize(heard)
+    let t = WakeWordMatcher.normalize(target)
+    guard h.count >= 3, t.count >= 3 else { return 0 }
+    guard endsWithEESound(h), endsWithEESound(t) else { return 0 }
+    let hv = vowelGroupCount(h), tv = vowelGroupCount(t)
+    guard hv == 2, tv == 2 else { return 0 }
+    var score = 0.55
+    let csH = consonantSkeleton(h), csT = consonantSkeleton(t)
+    if !csH.isEmpty, csH == csT { score = 0.62 }
+    return min(score, eeSkeletonCap)
   }
 
   public static func isKnownVariant(_ a: String, of b: String) -> Bool {

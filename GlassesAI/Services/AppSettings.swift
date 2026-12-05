@@ -30,6 +30,7 @@ enum Keys {
   static let grokSpeechSpeed = "grokSpeechSpeed"
   static let rememberTurns = "rememberTurns"
   static let punchListAutoStopMinutes = "punchListAutoStopMinutes"
+  static let learnedWakeAliases = "learnedWakeAliases"
 }
 
 enum Defaults {
@@ -243,5 +244,28 @@ enum STTBudgetStore {
   }
   static func save(_ b: STTBudget, _ d: UserDefaults = .standard) {
     if let data = try? JSONEncoder().encode(b) { d.set(data, forKey: key) }
+  }
+}
+
+
+enum LearnedWakeAliasStore {
+  static func load(_ d: UserDefaults = .standard) -> WakeAliasBank {
+    if let data = d.data(forKey: Keys.learnedWakeAliases),
+       let bank = try? JSONDecoder().decode(WakeAliasBank.self, from: data) {
+      return bank
+    }
+    return WakeAliasBank(phrase: "", names: [])
+  }
+
+  static func save(_ bank: WakeAliasBank, _ d: UserDefaults = .standard) {
+    if let data = try? JSONEncoder().encode(bank) { d.set(data, forKey: Keys.learnedWakeAliases) }
+  }
+
+  static func clear(_ d: UserDefaults = .standard) {
+    d.removeObject(forKey: Keys.learnedWakeAliases)
+  }
+
+  static func names(for phrase: String, _ d: UserDefaults = .standard) -> [String] {
+    load(d).names(for: phrase)
   }
 }

@@ -201,7 +201,7 @@ public enum WakeDetection {
     return out
   }
 
-  public static func lastMatch(in transcript: String, configuredPhrase: String) -> WakeHit? {
+  public static func lastMatch(in transcript: String, configuredPhrase: String, learnedNames: [String] = []) -> WakeHit? {
     let raw = WakeWordMatcher.words(in: transcript)
     var best: WakeHit?
     for phrase in phrasesToTry(configured: configuredPhrase) {
@@ -235,19 +235,58 @@ public enum WakeDetection {
       }
     }
     if best == nil {
-      best = customVariantHit(in: raw, configuredPhrase: configuredPhrase)
+      best = learnedAliasHit(in: raw, configuredPhrase: configuredPhrase, learnedNames: learnedNames)
+        ?? customVariantHit(in: raw, configuredPhrase: configuredPhrase, learnedNames: learnedNames)
         ?? fuzzyCustomHit(in: raw, transcript: transcript, configuredPhrase: configuredPhrase)
     }
     return best
   }
 
+  /// High-priority exact / near-exact match of a trained name (“Elsie”, “Kelsey”) after the opener.
+  public static func learnedAliasHit(in raw: [String], configuredPhrase: String, learnedNames: [String]) -> WakeHit? {
+    let names = learnedNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !WakeWordMatcher.normalize($0).isEmpty }
+    guard !names.isEmpty else { return nil }
+    let cfg = WakeVariants.openerAndTail(configuredPhrase)
+    let norm = raw.map { WakeWordMatcher.normalize($0) }
+    var best: (end: Int, window: String)?
+    let startLimit = min(raw.count, 8)
+    for i in 0..<startLimit {
+      let word = norm[i]
+      if cfg.opener.isEmpty || WakeVariants.isOpener(word) {
+        let tailStart = cfg.opener.isEmpty ? i : i + 1
+        for span in 1...2 where tailStart + span <= raw.count {
+          let heardTail = raw[tailStart..<(tailStart + span)].map { WakeWordMatcher.normalize($0) }.joined()
+          if names.contains(where: { WakeAliasBank.isNearExact(heardTail, alias: $0) }) {
+            let end = tailStart + span
+            if best == nil || end >= best!.end { best = (end, rawPrefix(raw, end: end)) }
+          }
+        }
+      }
+      for prefix in ["hey", "oye", "hay", "ey", "a"] where word.hasPrefix(prefix) && word.count > prefix.count {
+        let rest = String(word.dropFirst(prefix.count))
+        if names.contains(where: { WakeAliasBank.isNearExact(rest, alias: $0) }) {
+          let end = i + 1
+          if best == nil || end >= best!.end { best = (end, rawPrefix(raw, end: end)) }
+        }
+      }
+    }
+    guard let hit = best else { return nil }
+    return WakeHit(
+      remainder: raw[hit.end...].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines),
+      matchedAs: hit.window,
+      against: configuredPhrase,
+      opener: opener(in: raw, wordIndexAfter: hit.end),
+      wordIndexAfter: hit.end)
+  }
+
   /// Exact (normalized) match of a generated or known custom spelling: "hey aussie", "hey oz e", "heyozzy".
   /// Unlike `WakeWordMatcher`, this does not allow extra edit distance on the alias itself.
-  public static func customVariantHit(in raw: [String], configuredPhrase: String) -> WakeHit? {
+  public static func customVariantHit(in raw: [String], configuredPhrase: String, learnedNames: [String] = []) -> WakeHit? {
     let cfg = WakeVariants.openerAndTail(configuredPhrase)
     guard !cfg.tail.isEmpty else { return nil }
     var tails = Set<String>()
     tails.insert(cfg.tail)
+    for n in learnedNames { let k = WakeWordMatcher.normalize(n); if !k.isEmpty { tails.insert(k) } }
     for v in WakeVariants.phrases(for: configuredPhrase) {
       let p = WakeVariants.openerAndTail(v)
       if !p.tail.isEmpty { tails.insert(p.tail) }
@@ -322,8 +361,8 @@ public enum WakeDetection {
       wordIndexAfter: hit.end)
   }
 
-  public static func strip(_ transcript: String, configuredPhrase: String) -> String {
-    lastMatch(in: transcript, configuredPhrase: configuredPhrase)?.remainder
+  public static func strip(_ transcript: String, configuredPhrase: String, learnedNames: [String] = []) -> String {
+    lastMatch(in: transcript, configuredPhrase: configuredPhrase, learnedNames: learnedNames)?.remainder
       ?? transcript.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
@@ -381,18 +420,29 @@ public enum WakeDetection {
   public static func bestConfiguredWindow(in transcript: String, configuredPhrase: String) -> (window: String, score: Double)? {
     let raw = WakeWordMatcher.words(in: transcript)
     guard !raw.isEmpty else { return nil }
-    var best: (window: String, score: Double)?
-    let startLimit = min(raw.count, 8)
-    for i in 0..<startLimit {
-      for span in 1...4 where i + span <= raw.count {
-        let window = raw[i..<(i + span)].joined(separator: " ")
-        let score = WakeVariants.score(heard: window, configured: configuredPhrase)
-        if best == nil || score > best!.score {
-          best = (window, score)
-        }
+    let norm = raw.map { WakeWordMatcher.normalize($0) }
+    // Always score opener + the following 1-2 words. The name dominates the score.
+    // A bare "Hey" (score 0) must not win over "Hey Elsie".
+    var candidates: [(window: String, score: Double, hasName: Bool)] = []
+    if let i = norm.firstIndex(where: { WakeVariants.isOpener($0) }) {
+      for span in 1...2 where i + 1 + span <= raw.count {
+        let end = i + 1 + span
+        let window = raw[i..<end].joined(separator: " ")
+        candidates.append((window, WakeVariants.score(heard: window, configured: configuredPhrase), true))
       }
+      if candidates.isEmpty {
+        let window = raw[i]
+        candidates.append((window, WakeVariants.score(heard: window, configured: configuredPhrase), false))
+      }
+    } else {
+      let window = raw.prefix(2).joined(separator: " ")
+      candidates.append((window, WakeVariants.score(heard: window, configured: configuredPhrase), false))
     }
-    return best
+    return candidates.max { a, b in
+      if a.score != b.score { return a.score < b.score }
+      if a.hasName != b.hasName { return !a.hasName && b.hasName }
+      return a.window.count < b.window.count
+    }.map { ($0.window, $0.score) }
   }
 
   /// Verbatim transcript + best custom/configured score vs the wake threshold.

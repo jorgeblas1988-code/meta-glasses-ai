@@ -152,6 +152,25 @@ final class AssistantCoordinator: ObservableObject {
 
   // MARK: - Public controls
 
+  private var resumeAfterTraining = false
+
+  /// Stops wake listening so Settings can use the mic to train the wake phrase.
+  func pauseForWakeTraining() {
+    resumeAfterTraining = wantListening && !punchListActive
+    if state.isRunning, !punchListActive {
+      wantListening = false
+      note("🔎 Listening paused for wake-phrase training")
+      teardownListening(idleTimer: true)
+      state = .off
+    }
+  }
+
+  func resumeAfterWakeTraining() {
+    guard resumeAfterTraining else { return }
+    resumeAfterTraining = false
+    start()
+  }
+
   func start() {
     guard !state.isRunning else { return }
     settings = AppSettings.load()
@@ -338,7 +357,8 @@ final class AssistantCoordinator: ObservableObject {
         requireOnDevice: settings.requireOnDevice,
         allowPhoneFallback: settings.allowPhoneMic,
         mode: mode,
-        requireWakePhrase: settings.requireWakePhrase))
+        requireWakePhrase: settings.requireWakePhrase,
+        learnedNames: LearnedWakeAliasStore.names(for: settings.wakePhrase)))
       state = .listening
       if mode == .utterance {
         let hint = settings.requireWakePhrase ? " — say “\(settings.wakePhrase)”, then the note" : ""
@@ -423,14 +443,14 @@ final class AssistantCoordinator: ObservableObject {
   /// Strips the wake phrase, optionally re-transcribes with Grok STT, and drops questions that are too short or garbled.
   private func finalizeAndHandle(_ raw: String, audio: (data: Data, duration: Double)?) async {
     settings = AppSettings.load()
-    var question = WakeDetection.strip(raw, configuredPhrase: settings.wakePhrase)
+    var question = WakeDetection.strip(raw, configuredPhrase: settings.wakePhrase, learnedNames: LearnedWakeAliasStore.names(for: settings.wakePhrase))
     if let audio, settings.transcribeWithGrok,
        let key = KeychainStore.get(account: AIProvider.xai.keychainAccount), !key.isEmpty {
       note(String(format: "🔎 Transcribing %.1f s of question audio with Grok STT…", audio.duration))
       let lang = lastQuestionLanguage ?? ListeningLanguage.languageCode(of: settings.localeID)
       if let result = await GrokSTT.transcribe(wav: audio.data, language: lang, apiKey: key,
-                                              extraKeyterms: WakeVariants.contextualStrings(for: settings.wakePhrase)) {
-        let stripped = WakeDetection.strip(result.text, configuredPhrase: settings.wakePhrase)
+                                              extraKeyterms: WakeVariants.contextualStrings(for: settings.wakePhrase, learnedNames: LearnedWakeAliasStore.names(for: settings.wakePhrase))) {
+        let stripped = WakeDetection.strip(result.text, configuredPhrase: settings.wakePhrase, learnedNames: LearnedWakeAliasStore.names(for: settings.wakePhrase))
         note("🔎 Grok STT: \(GrokTranscription.costSummary(duration: result.duration > 0 ? result.duration : audio.duration)) — “\(stripped.prefix(80))”")
         if !QuestionQuality.isTooShort(stripped) {
           question = stripped
@@ -1384,7 +1404,7 @@ final class AssistantCoordinator: ObservableObject {
       wav: data,
       language: ListeningLanguage.languageCode(of: settings.localeID),
       apiKey: key,
-      extraKeyterms: WakeVariants.contextualStrings(for: settings.wakePhrase))
+      extraKeyterms: WakeVariants.contextualStrings(for: settings.wakePhrase, learnedNames: LearnedWakeAliasStore.names(for: settings.wakePhrase)))
     if let result {
       let billed = result.duration > 0 ? result.duration : duration
       budget = budget.recording(seconds: billed, on: day)

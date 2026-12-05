@@ -27,6 +27,8 @@ final class WakeWordListener: ObservableObject {
     var allowPhoneFallback: Bool
     var mode: ListenMode = .wakeWord
     var requireWakePhrase: Bool = true
+    /// Trained Apple-mishearing names for the current custom phrase (e.g. “Elsie”, “Kelsey”).
+    var learnedNames: [String] = []
   }
 
   enum ListenerError: LocalizedError {
@@ -128,6 +130,9 @@ final class WakeWordListener: ObservableObject {
   private var lastWakeSpotSent: Date?
   private var wakeSpotTimes: [Date] = []
   private var wakeSpotInFlight = false
+  private var unmatchedOpenerAt: Date?
+  private var unmatchedOpenerText = ""
+  private var unmatchedOpenerLogged = ""
 
   /// Grok STT for a short background clip. Returns the transcript, or nil. Wired by the coordinator.
   var transcribeBackgroundClip: ((Data, Double) async -> String?)?
@@ -217,6 +222,9 @@ final class WakeWordListener: ObservableObject {
     lastHeartbeatAt = Date.distantPast
     burst.reset()
     wakeSpotInFlight = false
+    unmatchedOpenerAt = nil
+    unmatchedOpenerText = ""
+    unmatchedOpenerLogged = ""
 
     resetCapture()
     beginRecognitionTask()
@@ -388,7 +396,7 @@ final class WakeWordListener: ObservableObject {
   }
 
   private func contextualStrings(for slot: Slot, config cfg: Config) -> [String] {
-    var context = WakeVariants.contextualStrings(for: cfg.wakePhrase) + [
+    var context = WakeVariants.contextualStrings(for: cfg.wakePhrase, learnedNames: cfg.learnedNames) + [
       "Jarvis", "Hey Jarvis", "Oye Jarvis", "Hey Jervis", "Hey Jarvas",
       "hey jay bee", "hey JV", "hey J B", "JB", "jay bee", "Hey JB", "Oye JB", "Hey Judy",
       "punch list", "controller", "station", "work order",
@@ -575,7 +583,7 @@ final class WakeWordListener: ObservableObject {
       let configured = cfg.wakePhrase
       var hit: WakeHit?
       let matchedCands: [TranscriptCandidate] = candidates.compactMap { c in
-        guard let m = WakeDetection.lastMatch(in: c.text, configuredPhrase: configured) else { return nil }
+        guard let m = WakeDetection.lastMatch(in: c.text, configuredPhrase: configured, learnedNames: cfg.learnedNames) else { return nil }
         if hit == nil || m.wordIndexAfter >= hit!.wordIndexAfter { hit = m }
         return TranscriptCandidate(localeID: c.localeID, text: m.remainder, confidence: c.confidence)
       }
@@ -634,6 +642,7 @@ final class WakeWordListener: ObservableObject {
   }
 
   private func logNearMiss(in transcript: String, configured: String) {
+    noteUnmatchedOpener(transcript)
     let check = WakeDetection.wakeCheck(in: transcript, configuredPhrase: configured)
     if check.openerHeard {
       let line = "Wake check: \(check.logText)"
@@ -652,6 +661,8 @@ final class WakeWordListener: ObservableObject {
   private func applyCapture(text: String, announceWake: Bool, hit: WakeHit?) {
     switch phase {
     case .listening:
+      unmatchedOpenerAt = nil
+      unmatchedOpenerText = ""
       phase = .awake
       awakeSince = Date()
       lastChange = Date()
@@ -719,6 +730,7 @@ final class WakeWordListener: ObservableObject {
     let now = Date()
     switch phase {
     case .listening:
+      maybeUnmatchedOpenerSTT(now: now)
       if sceneIsInactive {
         maybeBackgroundHeartbeat(now: now)
         maybeBackgroundWakeSpot(now: now)
@@ -771,6 +783,98 @@ final class WakeWordListener: ObservableObject {
 
   // MARK: - Lock screen / background
 
+  private func noteUnmatchedOpener(_ transcript: String) {
+    guard phase == .listening, config?.requireWakePhrase == true else { return }
+    if let name = UnmatchedOpenerPolicy.followingName(in: transcript) {
+      if unmatchedOpenerAt == nil {
+        diag("Unmatched opener “\(name)” after hey/oye — if nothing wakes in \(String(format: "%.1f", UnmatchedOpenerPolicy.wait)) s, Grok STT will try the clip")
+      }
+      // Restart the wait while Apple is still extending the utterance so we send after ~1.5 s of no wake.
+      unmatchedOpenerAt = Date()
+      unmatchedOpenerText = transcript
+    }
+  }
+
+  private func maybeUnmatchedOpenerSTT(now: Date) {
+    guard phase == .listening, let started = unmatchedOpenerAt else { return }
+    guard now.timeIntervalSince(started) >= UnmatchedOpenerPolicy.wait else { return }
+    let text = unmatchedOpenerText
+    unmatchedOpenerAt = nil
+    let name = UnmatchedOpenerPolicy.followingName(in: text) ?? text
+    sendWakeSpotClip(reason: "unmatched opener “\(name)” waited \(String(format: "%.1f", UnmatchedOpenerPolicy.wait)) s without a wake", now: now)
+  }
+
+  /// Shared by the unmatched-opener timer (foreground or locked) and the background VAD path.
+  private func sendWakeSpotClip(reason: String, now: Date) {
+    guard phase == .listening || phase == .awake else {
+      diag("Grok STT wake-spot skipped — not listening (" + reason + ")")
+      return
+    }
+    guard let transcribe = transcribeBackgroundClip else {
+      diag("Grok STT wake-spot skipped — no transcriber wired (" + reason + ")")
+      return
+    }
+    guard !wakeSpotInFlight else {
+      diag("Grok STT wake-spot skipped — already in flight (" + reason + ")")
+      return
+    }
+    guard let clip = questionAudio.peekRecentWAV(maxSeconds: BackgroundWakePolicy.maxClip) else {
+      diag("Grok STT wake-spot skipped — no audio clip (" + reason + ")")
+      return
+    }
+    wakeSpotTimes = wakeSpotTimes.filter { now.timeIntervalSince($0) < 60 }
+    if let why = BackgroundWakePolicy.skipReason(
+      clipDuration: clip.duration,
+      usedToday: STTBudgetStore.load().rolled(to: STTBudget.dayKey()).wakeSpotSeconds,
+      clipsInLastMinute: wakeSpotTimes.count,
+      lastSent: lastWakeSpotSent,
+      now: now
+    ) {
+      diag("Grok STT wake-spot skipped — " + why + " (" + reason + ")")
+      return
+    }
+    wakeSpotInFlight = true
+    lastWakeSpotSent = now
+    wakeSpotTimes.append(now)
+    diag(String(format: "Grok STT wake-spot — sending %.1f s (%@)", clip.duration, reason))
+    let duration = clip.duration
+    Task { @MainActor [weak self] in
+      defer { self?.wakeSpotInFlight = false }
+      guard let self else { return }
+      let text = await transcribe(clip.data, duration)
+      guard let text, !text.isEmpty else {
+        self.diag("Grok STT wake-spot returned no text (" + reason + ")")
+        return
+      }
+      let configured = self.config?.wakePhrase ?? ""
+      let learned = self.config?.learnedNames ?? []
+      if self.phase == .awake {
+        let stripped = WakeDetection.strip(text, configuredPhrase: configured, learnedNames: learned)
+        let use = stripped.isEmpty ? text : stripped
+        self.diag("Grok STT wake-spot (question): “\(use.prefix(80))”")
+        if !use.isEmpty {
+          self.applyCapture(text: use, announceWake: false, hit: nil)
+          if !QuestionQuality.isTooShort(use) {
+            self.finishQuestion(reason: "Grok STT after a speech burst")
+          }
+        }
+        return
+      }
+      guard self.phase == .listening else {
+        self.diag("Grok STT wake-spot ignored — no longer listening")
+        return
+      }
+      if let hit = WakeDetection.lastMatch(in: text, configuredPhrase: configured, learnedNames: learned) {
+        self.diag("Grok STT wake-spot heard “\(text.prefix(80))” — wake “\(hit.matchedAs)” as \(hit.against)")
+        self.sourceLocale = self.slots.first?.localeID
+        self.applyCapture(text: hit.remainder, announceWake: true, hit: hit)
+      } else {
+        let check = WakeDetection.wakeCheck(in: text, configuredPhrase: configured)
+        self.diag("Grok STT wake-spot: “\(text.prefix(80))” — no wake. \(check.logText)")
+      }
+    }
+  }
+
   private func maybeBackgroundHeartbeat(now: Date) {
     guard now.timeIntervalSince(lastHeartbeatAt) >= BackgroundWakePolicy.heartbeat else { return }
     lastHeartbeatAt = now
@@ -790,60 +894,7 @@ final class WakeWordListener: ObservableObject {
     guard step == .complete else { return }
     let speechFor = burst.speechFor
     burst.reset()
-    guard phase == .listening || phase == .awake, let transcribe = transcribeBackgroundClip, !wakeSpotInFlight else { return }
-    guard let clip = questionAudio.peekRecentWAV(maxSeconds: BackgroundWakePolicy.maxClip) else { return }
-    wakeSpotTimes = wakeSpotTimes.filter { now.timeIntervalSince($0) < 60 }
-    if let why = BackgroundWakePolicy.skipReason(
-      clipDuration: clip.duration,
-      usedToday: STTBudgetStore.load().rolled(to: STTBudget.dayKey()).wakeSpotSeconds,
-      clipsInLastMinute: wakeSpotTimes.count,
-      lastSent: lastWakeSpotSent,
-      now: now
-    ) {
-      if why != "cooldown" {
-        diag("Background speech burst (\(String(format: "%.1f", speechFor)) s) not sent to Grok STT — \(why)")
-      }
-      return
-    }
-    // If Apple just produced a partial and already had a chance to match, still send:
-    // the v1.1.8 log showed only “Hey” arriving while locked.
-    wakeSpotInFlight = true
-    lastWakeSpotSent = now
-    wakeSpotTimes.append(now)
-    let duration = clip.duration
-    diag(String(format: "Background speech burst — sending %.1f s to Grok STT to spot the wake phrase (Apple last partial %@)",
-                duration,
-                secondsSincePartial < 0 ? "none" : String(format: "%.1f s ago", secondsSincePartial)))
-    Task { @MainActor [weak self] in
-      defer { self?.wakeSpotInFlight = false }
-      guard let self, self.phase == .listening else { return }
-      let text = await transcribe(clip.data, duration)
-      guard let text, !text.isEmpty else {
-        self.diag("Background Grok STT returned no text")
-        return
-      }
-      let configured = self.config?.wakePhrase ?? ""
-      if self.phase == .awake {
-        let stripped = WakeDetection.strip(text, configuredPhrase: configured)
-        let use = stripped.isEmpty ? text : stripped
-        self.diag("Background Grok STT (question): “\(use.prefix(80))”")
-        if !use.isEmpty {
-          self.applyCapture(text: use, announceWake: false, hit: nil)
-          if !QuestionQuality.isTooShort(use) {
-            self.finishQuestion(reason: "background Grok STT after a speech burst")
-          }
-        }
-        return
-      }
-      if let hit = WakeDetection.lastMatch(in: text, configuredPhrase: configured) {
-        self.diag("Background Grok STT heard “\(text.prefix(80))” — wake “\(hit.matchedAs)” as \(hit.against)")
-        self.sourceLocale = self.slots.first?.localeID
-        self.applyCapture(text: hit.remainder, announceWake: true, hit: hit)
-      } else {
-        let check = WakeDetection.wakeCheck(in: text, configuredPhrase: configured)
-        self.diag("Background Grok STT: “\(text.prefix(80))” — no wake. \(check.logText)")
-      }
-    }
+    sendWakeSpotClip(reason: String(format: "background speech burst %.1f s", speechFor), now: now)
   }
 
   // MARK: - Interruptions & route changes
