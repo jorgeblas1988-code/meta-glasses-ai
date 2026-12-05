@@ -38,6 +38,90 @@ public enum WakePhrasePreset: String, CaseIterable, Identifiable, Sendable {
   }
 }
 
+/// Settings selection for the wake phrase. The chosen preset is stored separately from the
+/// listening phrase so Custom stays selected even before the user types one, and so a typed
+/// phrase that happens to equal a built-in name does not snap the picker off Custom.
+public struct WakePhraseChoice: Equatable, Sendable {
+  public var preset: WakePhrasePreset
+  /// Phrase the listener uses. Empty when Custom is selected and nothing has been typed yet.
+  public var phrase: String
+  /// Last typed custom phrase (kept when switching to a built-in so Custom can restore it).
+  public var customPhrase: String
+
+  public var showsCustomField: Bool { preset == .custom }
+
+  /// Listening must not start on an empty custom phrase.
+  public var canStartListening: Bool {
+    !phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  public init(preset: WakePhrasePreset, phrase: String, customPhrase: String) {
+    self.preset = preset
+    self.phrase = phrase
+    self.customPhrase = customPhrase
+  }
+
+  /// Resolve the current choice from stored values. When `presetRaw` is missing (upgrades from
+  /// 1.1.7 and earlier), infer the preset from the stored phrase via `WakePhrasePreset.of`.
+  public static func load(presetRaw: String?, phrase: String, customPhrase: String?) -> WakePhraseChoice {
+    let storedCustom = customPhrase ?? ""
+    if let raw = presetRaw, let preset = WakePhrasePreset(rawValue: raw) {
+      if preset == .custom {
+        let trimmedCustom = storedCustom.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective: String
+        if !trimmedCustom.isEmpty {
+          effective = storedCustom
+        } else if WakePhrasePreset.of(stored: phrase) == .custom {
+          // Legacy: only the phrase was stored, and it is not a built-in.
+          effective = phrase
+        } else {
+          // Custom was just picked; do not keep silently listening for a built-in phrase.
+          effective = ""
+        }
+        return WakePhraseChoice(preset: .custom, phrase: effective, customPhrase: effective)
+      }
+      return WakePhraseChoice(preset: preset, phrase: preset.phrase, customPhrase: storedCustom)
+    }
+    let inferred = WakePhrasePreset.of(stored: phrase)
+    if inferred == .custom {
+      let custom = storedCustom.isEmpty ? phrase : storedCustom
+      return WakePhraseChoice(preset: .custom, phrase: custom, customPhrase: custom)
+    }
+    return WakePhraseChoice(preset: inferred, phrase: inferred.phrase, customPhrase: storedCustom)
+  }
+
+  /// Apply a picker selection. Picking Custom restores a previously typed custom phrase, or
+  /// starts empty (never leaves a built-in phrase as the listener value).
+  public func selecting(_ preset: WakePhrasePreset) -> WakePhraseChoice {
+    if preset == .custom {
+      let kept = customPhrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : customPhrase
+      return WakePhraseChoice(preset: .custom, phrase: kept, customPhrase: kept)
+    }
+    return WakePhraseChoice(preset: preset, phrase: preset.phrase, customPhrase: customPhrase)
+  }
+
+  /// Apply text typed in the custom field. The preset stays Custom even if the text equals a built-in.
+  public func updatingCustom(_ text: String) -> WakePhraseChoice {
+    WakePhraseChoice(preset: .custom, phrase: text, customPhrase: text)
+  }
+
+  /// One-shot 1.1.7 migration of an empty phrase or the old default "Hey JB" to "Hey Jarvis".
+  /// Never changes the phrase when the user has an explicit Custom preset.
+  public static func phraseAfterJarvisMigration(
+    alreadyMigrated: Bool,
+    storedPresetRaw: String?,
+    storedPhrase: String
+  ) -> String {
+    if alreadyMigrated { return storedPhrase }
+    if storedPresetRaw == WakePhrasePreset.custom.rawValue { return storedPhrase }
+    let current = storedPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
+    if current.isEmpty || current.compare(WakePhrasePreset.heyJB.phrase, options: .caseInsensitive) == .orderedSame {
+      return WakePhrasePreset.defaultPhrase
+    }
+    return storedPhrase
+  }
+}
+
 public enum WakeOpener: String, Equatable, Sendable {
   case english
   case spanish

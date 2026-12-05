@@ -158,6 +158,12 @@ Apple's speech recognizer dies after about a minute; the app restarts it automat
   Settings → “Always include a photo” is on: start stream → first frame (≤ 4 s) → stop stream → AI → listen again.
   Stream errors (“Critical error, the stream should end”) are logged (🔎) and never shown as a modal alert.
   A rejected API key shows “xAI key rejected - paste a new key in Settings” and is spoken once.
+- **v1.1.8**
+  - **Custom wake phrase**: Settings now stores the chosen preset separately, so picking Custom
+    shows the text field immediately and stays on Custom after you leave Settings or restart.
+    A previously typed custom phrase is restored if you switch away and back; an empty custom
+    phrase does not snap back to Hey Jarvis or JB listen, and listening will not start until
+    you type one. A custom phrase that happens to equal a built-in name still stays Custom.
 - **v1.1.7**
   - **Wake phrase**: default is **Hey Jarvis** (a real dictionary word, same in Spanish). “Oye Jarvis” means a Spanish
     question. “Hey JB” and mis-hearings (“hey judy”, “hey jervis”, “hey travis” + a question, “baby …” at the start)

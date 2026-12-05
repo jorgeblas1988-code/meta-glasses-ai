@@ -5,6 +5,8 @@ import Foundation
 enum Keys {
   static let provider = "provider"
   static let wakePhrase = "wakePhrase"
+  static let wakePhrasePreset = "wakePhrasePreset"
+  static let customWakePhrase = "customWakePhrase"
   static let transcribeWithGrok = "transcribeWithGrok"
   static let requireWakePhrase = "requireWakePhrase"
   static let jbWebhookURL = "jbWebhookURL"
@@ -33,6 +35,8 @@ enum Keys {
 enum Defaults {
   static let provider = AIProvider.xai.rawValue
   static let wakePhrase = WakePhrasePreset.defaultPhrase
+  static let wakePhrasePreset = WakePhrasePreset.jarvis.rawValue
+  static let customWakePhrase = ""
   static let transcribeWithGrok = true   // v1.1.7: Grok STT for the question, $0.10/hr (~$0.0003 per question)
   static let requireWakePhrase = true
   static let jbWebhookURL = ""
@@ -83,19 +87,39 @@ enum Defaults {
     UserDefaults.standard.register(defaults: d)
     migrateLanguageDefault()
     migrateWakePhraseJarvis()
+    seedWakePhrasePresetIfNeeded()
   }
 
   /// v1.1.7: the default wake phrase became "Hey Jarvis". Installs that still have the old default
   /// ("Hey JB") move over once; a user who picked "Hey JB" from the new picker after this flag is set is left alone.
+  /// An explicit Custom choice is never overwritten, even if the custom phrase is still empty.
   private static func migrateWakePhraseJarvis() {
     let ud = UserDefaults.standard
     let flag = "migratedWakeJarvis117"
-    guard !ud.bool(forKey: flag) else { return }
-    let current = (ud.string(forKey: Keys.wakePhrase) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    if current.isEmpty || current.compare(WakePhrasePreset.heyJB.phrase, options: .caseInsensitive) == .orderedSame {
-      ud.set(WakePhrasePreset.defaultPhrase, forKey: Keys.wakePhrase)
+    let already = ud.bool(forKey: flag)
+    let current = ud.string(forKey: Keys.wakePhrase) ?? ""
+    let next = WakePhraseChoice.phraseAfterJarvisMigration(
+      alreadyMigrated: already,
+      storedPresetRaw: ud.string(forKey: Keys.wakePhrasePreset),
+      storedPhrase: current
+    )
+    if next != current { ud.set(next, forKey: Keys.wakePhrase) }
+    if !already { ud.set(true, forKey: flag) }
+  }
+
+  /// v1.1.8: persist the picker preset so Custom stays selected. 1.1.7 installs have no key yet,
+  /// so infer it from the stored phrase once. Do not register a default for this key — that would
+  /// hide "unset" and make a custom or "JB listen" upgrade look like Hey Jarvis.
+  static func seedWakePhrasePresetIfNeeded(_ d: UserDefaults = .standard) {
+    if d.object(forKey: Keys.wakePhrasePreset) != nil { return }
+    let phrase = d.string(forKey: Keys.wakePhrase) ?? Defaults.wakePhrase
+    let custom = d.string(forKey: Keys.customWakePhrase)
+    let choice = WakePhraseChoice.load(presetRaw: nil, phrase: phrase, customPhrase: custom)
+    d.set(choice.preset.rawValue, forKey: Keys.wakePhrasePreset)
+    if choice.preset == .custom {
+      let existing = (custom ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if existing.isEmpty { d.set(choice.customPhrase, forKey: Keys.customWakePhrase) }
     }
-    ud.set(true, forKey: flag)
   }
 
   /// v1.1.3: the default Language became "English + Spanish". Installs that still have the old

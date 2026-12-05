@@ -6,6 +6,8 @@ struct SettingsView: View {
 
   @AppStorage(Keys.provider) private var providerRaw = Defaults.provider
   @AppStorage(Keys.wakePhrase) private var wakePhrase = Defaults.wakePhrase
+  @AppStorage(Keys.wakePhrasePreset) private var wakePhrasePresetRaw = Defaults.wakePhrasePreset
+  @AppStorage(Keys.customWakePhrase) private var customWakePhrase = Defaults.customWakePhrase
   @AppStorage(Keys.transcribeWithGrok) private var transcribeWithGrok = Defaults.transcribeWithGrok
   @AppStorage(Keys.requireWakePhrase) private var requireWakePhrase = Defaults.requireWakePhrase
   @AppStorage(Keys.systemPrompt) private var systemPrompt = Defaults.systemPrompt
@@ -38,11 +40,28 @@ struct SettingsView: View {
   }
 
 
+  private var wakeChoice: WakePhraseChoice {
+    WakePhraseChoice.load(presetRaw: wakePhrasePresetRaw, phrase: wakePhrase, customPhrase: customWakePhrase)
+  }
+
   private var wakePresetBinding: Binding<WakePhrasePreset> {
     Binding(
-      get: { WakePhrasePreset.of(stored: wakePhrase) },
-      set: { if $0 != .custom { wakePhrase = $0.phrase } }
+      get: { wakeChoice.preset },
+      set: { applyWakeChoice(wakeChoice.selecting($0)) }
     )
+  }
+
+  private var customWakePhraseBinding: Binding<String> {
+    Binding(
+      get: { customWakePhrase },
+      set: { applyWakeChoice(wakeChoice.updatingCustom($0)) }
+    )
+  }
+
+  private func applyWakeChoice(_ next: WakePhraseChoice) {
+    wakePhrasePresetRaw = next.preset.rawValue
+    wakePhrase = next.phrase
+    customWakePhrase = next.customPhrase
   }
 
   var body: some View {
@@ -66,11 +85,15 @@ struct SettingsView: View {
           Picker("Wake phrase", selection: wakePresetBinding) {
             ForEach(WakePhrasePreset.allCases) { Text($0.label).tag($0) }
           }
-          if WakePhrasePreset.of(stored: wakePhrase) == .custom {
-            TextField("Custom wake phrase", text: $wakePhrase)
+          if wakeChoice.showsCustomField {
+            TextField("Custom wake phrase", text: customWakePhraseBinding)
               .textInputAutocapitalization(.never).autocorrectionDisabled()
+            if !wakeChoice.canStartListening {
+              Text("Type a custom wake phrase before listening can start.")
+                .font(.footnote).foregroundStyle(.secondary)
+            }
           }
-          Text("When this is on (the default), both Q&A and punch-list listening only act after you say the phrase — for example “Hey Jarvis, what’s leaking?” or “Oye Jarvis, agrega un problema.” Typed notes do not need it. “Hey Jarvis” is the default (a real word, same in Spanish). “Hey JB” and “Oye JB” still work as a backup, including mis-hearings like “hey judy” or “hey jervis”. “Tell JB …” / “Ask JB …” is unchanged. Turn the phrase off to act on every utterance.")
+          Text("When this is on (the default), both Q&A and punch-list listening only act after you say the phrase — for example “Hey Jarvis, what’s leaking?” or “Oye Jarvis, agrega un problema.” Typed notes do not need it. “Hey Jarvis” is the default (a real word, same in Spanish). “Hey JB” and “Oye JB” still work as a backup, including mis-hearings like “hey judy” or “hey jervis”. Pick Custom to type your own phrase; it stays selected even if the text matches a built-in name. “Tell JB …” / “Ask JB …” is unchanged. Turn the phrase off to act on every utterance.")
             .font(.footnote).foregroundStyle(.secondary)
           Picker("Language", selection: $localeID) {
             ForEach(ListeningLanguage.options, id: \.id) { Text($0.label).tag($0.id) }
@@ -175,6 +198,7 @@ struct SettingsView: View {
       }
       .navigationTitle("Settings")
       .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+      .onAppear { Defaults.seedWakePhrasePresetIfNeeded() }
     }
     .fullScreenCover(isPresented: $showJBQRScanner) {
         NavigationStack {

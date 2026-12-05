@@ -144,3 +144,144 @@ final class WakeDetectionTests: XCTestCase {
     XCTAssertTrue(QuestionQuality.didntCatchLine(language: "es").lowercased().contains("perdón") || QuestionQuality.didntCatchLine(language: "es").lowercased().contains("perdon") || QuestionQuality.didntCatchLine(language: "es").contains("escuché") || QuestionQuality.didntCatchLine(language: "es").contains("escuche"))
   }
 }
+
+
+final class WakePhraseChoiceTests: XCTestCase {
+  func testSelectingCustomStaysCustomAndClearsBuiltInPhrase() {
+    let start = WakePhraseChoice.load(presetRaw: WakePhrasePreset.jarvis.rawValue, phrase: "Hey Jarvis", customPhrase: "")
+    let next = start.selecting(.custom)
+    XCTAssertEqual(next.preset, .custom)
+    XCTAssertEqual(next.phrase, "")
+    XCTAssertEqual(next.customPhrase, "")
+    XCTAssertTrue(next.showsCustomField)
+    XCTAssertFalse(next.canStartListening)
+    // Reloading the same stored values keeps Custom — the picker does not snap back.
+    let reloaded = WakePhraseChoice.load(presetRaw: next.preset.rawValue, phrase: next.phrase, customPhrase: next.customPhrase)
+    XCTAssertEqual(reloaded.preset, .custom)
+    XCTAssertEqual(reloaded.phrase, "")
+    XCTAssertTrue(reloaded.showsCustomField)
+  }
+
+  func testTypedCustomPhrasePersistsAndReloads() {
+    let start = WakePhraseChoice.load(presetRaw: WakePhrasePreset.jarvis.rawValue, phrase: "Hey Jarvis", customPhrase: "")
+    let typed = start.selecting(.custom).updatingCustom("Okay computer")
+    XCTAssertEqual(typed.preset, .custom)
+    XCTAssertEqual(typed.phrase, "Okay computer")
+    XCTAssertEqual(typed.customPhrase, "Okay computer")
+    XCTAssertTrue(typed.canStartListening)
+    let reloaded = WakePhraseChoice.load(presetRaw: "custom", phrase: "Okay computer", customPhrase: "Okay computer")
+    XCTAssertEqual(reloaded.preset, .custom)
+    XCTAssertEqual(reloaded.phrase, "Okay computer")
+    XCTAssertEqual(reloaded.customPhrase, "Okay computer")
+  }
+
+  func testEmptyCustomDoesNotRevertToBuiltIn() {
+    let empty = WakePhraseChoice(preset: .custom, phrase: "", customPhrase: "")
+    let reloaded = WakePhraseChoice.load(presetRaw: "custom", phrase: "", customPhrase: "")
+    XCTAssertEqual(reloaded, empty)
+    XCTAssertEqual(reloaded.preset, .custom)
+    XCTAssertFalse(reloaded.canStartListening)
+    // A leftover built-in listening phrase must not be kept while the UI says Custom.
+    let leftover = WakePhraseChoice.load(presetRaw: "custom", phrase: "Hey Jarvis", customPhrase: "")
+    XCTAssertEqual(leftover.preset, .custom)
+    XCTAssertEqual(leftover.phrase, "")
+    XCTAssertEqual(leftover.customPhrase, "")
+  }
+
+  func testCustomPhraseMatchingABuiltInStaysCustom() {
+    let typed = WakePhraseChoice(preset: .custom, phrase: "", customPhrase: "").updatingCustom("Hey Jarvis")
+    XCTAssertEqual(typed.preset, .custom)
+    XCTAssertEqual(typed.phrase, "Hey Jarvis")
+    XCTAssertTrue(typed.showsCustomField)
+    let reloaded = WakePhraseChoice.load(presetRaw: "custom", phrase: "Hey Jarvis", customPhrase: "Hey Jarvis")
+    XCTAssertEqual(reloaded.preset, .custom)
+    XCTAssertEqual(reloaded.phrase, "Hey Jarvis")
+    XCTAssertTrue(reloaded.showsCustomField)
+  }
+
+  func testBuiltInPresetsSetAndPersistTheirPhrase() {
+    let custom = WakePhraseChoice(preset: .custom, phrase: "Okay computer", customPhrase: "Okay computer")
+    for preset in [WakePhrasePreset.jarvis, .heyJB, .jbListen] {
+      let next = custom.selecting(preset)
+      XCTAssertEqual(next.preset, preset)
+      XCTAssertEqual(next.phrase, preset.phrase)
+      XCTAssertFalse(next.showsCustomField)
+      XCTAssertTrue(next.canStartListening)
+      // Previously typed custom text is kept so Custom can restore it.
+      XCTAssertEqual(next.customPhrase, "Okay computer")
+      let reloaded = WakePhraseChoice.load(presetRaw: preset.rawValue, phrase: next.phrase, customPhrase: next.customPhrase)
+      XCTAssertEqual(reloaded.preset, preset)
+      XCTAssertEqual(reloaded.phrase, preset.phrase)
+      XCTAssertFalse(reloaded.showsCustomField)
+    }
+    // Switching back to Custom restores the typed phrase.
+    let back = custom.selecting(.jarvis).selecting(.custom)
+    XCTAssertEqual(back.preset, .custom)
+    XCTAssertEqual(back.phrase, "Okay computer")
+  }
+
+  func testLoadWithoutPresetInfersFromStoredPhrase() {
+    XCTAssertEqual(WakePhraseChoice.load(presetRaw: nil, phrase: "Hey Jarvis", customPhrase: nil).preset, .jarvis)
+    XCTAssertEqual(WakePhraseChoice.load(presetRaw: nil, phrase: "hey jb", customPhrase: nil).preset, .heyJB)
+    XCTAssertEqual(WakePhraseChoice.load(presetRaw: nil, phrase: "JB listen", customPhrase: nil).preset, .jbListen)
+    let custom = WakePhraseChoice.load(presetRaw: nil, phrase: "Okay computer", customPhrase: nil)
+    XCTAssertEqual(custom.preset, .custom)
+    XCTAssertEqual(custom.phrase, "Okay computer")
+    XCTAssertEqual(custom.customPhrase, "Okay computer")
+  }
+
+  func testOfClassificationUnchangedForBuiltInStrings() {
+    XCTAssertEqual(WakePhrasePreset.of(stored: "Hey Jarvis"), .jarvis)
+    XCTAssertEqual(WakePhrasePreset.of(stored: "hey jarvis"), .jarvis)
+    XCTAssertEqual(WakePhrasePreset.of(stored: "hey jb"), .heyJB)
+    XCTAssertEqual(WakePhrasePreset.of(stored: "JB listen"), .jbListen)
+    XCTAssertEqual(WakePhrasePreset.of(stored: "Okay computer"), .custom)
+    XCTAssertEqual(WakePhrasePreset.of(stored: ""), .custom)
+    XCTAssertEqual(WakePhrasePreset.of(stored: "  Hey Jarvis  "), .jarvis)
+  }
+
+  func testJarvisMigrationNeverClobbersExplicitCustom() {
+    XCTAssertEqual(
+      WakePhraseChoice.phraseAfterJarvisMigration(alreadyMigrated: false, storedPresetRaw: "custom", storedPhrase: ""),
+      ""
+    )
+    XCTAssertEqual(
+      WakePhraseChoice.phraseAfterJarvisMigration(alreadyMigrated: false, storedPresetRaw: "custom", storedPhrase: "Okay computer"),
+      "Okay computer"
+    )
+    XCTAssertEqual(
+      WakePhraseChoice.phraseAfterJarvisMigration(alreadyMigrated: false, storedPresetRaw: "custom", storedPhrase: "Hey JB"),
+      "Hey JB"
+    )
+  }
+
+  func testJarvisMigrationStillMovesEmptyAndOldDefault() {
+    XCTAssertEqual(
+      WakePhraseChoice.phraseAfterJarvisMigration(alreadyMigrated: false, storedPresetRaw: nil, storedPhrase: ""),
+      "Hey Jarvis"
+    )
+    XCTAssertEqual(
+      WakePhraseChoice.phraseAfterJarvisMigration(alreadyMigrated: false, storedPresetRaw: nil, storedPhrase: "Hey JB"),
+      "Hey Jarvis"
+    )
+    XCTAssertEqual(
+      WakePhraseChoice.phraseAfterJarvisMigration(alreadyMigrated: false, storedPresetRaw: WakePhrasePreset.heyJB.rawValue, storedPhrase: "Hey JB"),
+      "Hey Jarvis"
+    )
+    XCTAssertEqual(
+      WakePhraseChoice.phraseAfterJarvisMigration(alreadyMigrated: false, storedPresetRaw: nil, storedPhrase: "JB listen"),
+      "JB listen"
+    )
+  }
+
+  func testJarvisMigrationIsOneShot() {
+    XCTAssertEqual(
+      WakePhraseChoice.phraseAfterJarvisMigration(alreadyMigrated: true, storedPresetRaw: nil, storedPhrase: "Hey JB"),
+      "Hey JB"
+    )
+    XCTAssertEqual(
+      WakePhraseChoice.phraseAfterJarvisMigration(alreadyMigrated: true, storedPresetRaw: "custom", storedPhrase: ""),
+      ""
+    )
+  }
+}
