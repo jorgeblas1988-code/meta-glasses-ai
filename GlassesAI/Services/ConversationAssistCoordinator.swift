@@ -46,7 +46,7 @@ final class ConversationAssistCoordinator: ObservableObject {
 
   private let engine = AVAudioEngine()
   private let speaker = Speaker()
-  private let client = ChatClient()
+  private var client = ChatClient()
   private let meter = LevelMeter()
   private let samples = UtteranceBuffer()
   private let requestBox = SpeechRequestBox()
