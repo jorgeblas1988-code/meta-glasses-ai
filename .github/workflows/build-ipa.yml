@@ -8,6 +8,7 @@ on:
       scheme:
         description: "GlassesAIFree (Bluetooth Classic, free Apple ID) or GlassesAI (Wi-Fi, paid team)"
         default: GlassesAIFree
+  pull_request:
 jobs:
   build:
     runs-on: macos-26
@@ -17,9 +18,9 @@ jobs:
       - name: Select Xcode 26.4
         run: sudo xcode-select -s /Applications/Xcode_26.4.app && xcodebuild -version
       - name: Build unsigned IPA
-        run: ./scripts/build-ipa.sh "${{ github.event.inputs.scheme }}"
+        run: ./scripts/build-ipa.sh "${{ github.event.inputs.scheme || 'GlassesAIFree' }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.event.inputs.scheme }}-unsigned-ipa
+          name: ${{ github.event.inputs.scheme || 'GlassesAIFree' }}-unsigned-ipa
           path: "*.ipa"
           retention-days: 14

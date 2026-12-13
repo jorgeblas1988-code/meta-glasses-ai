@@ -29,6 +29,10 @@ struct SettingsView: View {
   @AppStorage(Keys.grokSpeechSpeed) private var grokSpeechSpeed = Defaults.grokSpeechSpeed
   @AppStorage(Keys.rememberTurns) private var rememberTurns = Defaults.rememberTurns
   @AppStorage(Keys.punchListAutoStopMinutes) private var punchListAutoStopMinutes = Defaults.punchListAutoStopMinutes
+  @AppStorage(ConversationAssistKeys.workContext) private var assistWorkContext = ""
+  @AppStorage(ConversationAssistKeys.volume) private var assistVolume = ConversationAssistSettings.defaultVolume
+  @AppStorage(ConversationAssistKeys.chime) private var assistChime = true
+  @State private var hasVoiceProfile = false
   @State private var showJBQRScanner = false
   @State private var pendingJBQRCode: String?
   @State private var jbScannerError: String?
@@ -217,6 +221,26 @@ struct SettingsView: View {
           Stepper("Remember last \(rememberTurns) exchanges", value: $rememberTurns, in: 0...10)
         }
 
+        Section("Conversation Assist") {
+          Text("My work context")
+          TextEditor(text: $assistWorkContext).frame(minHeight: 80)
+          Text("Optional. Used when someone asks you about your work — for example irrigation and water management, controllers, and site walks. It is sent with the question, not stored as audio.")
+            .font(.footnote).foregroundStyle(.secondary)
+          VStack(alignment: .leading) {
+            Text("Whisper volume \(Int((assistVolume * 100).rounded()))%")
+            Slider(value: $assistVolume, in: ConversationAssistSettings.minVolume...ConversationAssistSettings.maxVolume, step: 0.05)
+          }
+          Toggle("Soft chime before the answer", isOn: $assistChime)
+          Text("Conversation Assist is separate from the wake word. It whispers through the glasses with the Grok voice selected above, at this volume. Your voice profile, if you enroll one on the main screen, is a pitch number only — the recording is discarded.")
+            .font(.footnote).foregroundStyle(.secondary)
+          if hasVoiceProfile {
+            Button("Forget my voice profile", role: .destructive) {
+              ConversationAssistSettings.clearVoiceProfile()
+              hasVoiceProfile = false
+            }
+          }
+        }
+
         Section("Punch list") {
           VStack(alignment: .leading) {
             Text("Auto-stop after \(punchListAutoStopMinutes) minutes")
@@ -250,6 +274,7 @@ struct SettingsView: View {
       .onAppear {
         Defaults.seedWakePhrasePresetIfNeeded()
         refreshLearned()
+        hasVoiceProfile = ConversationAssistSettings.load().voiceProfile != nil
       }
       .sheet(isPresented: $showWakeTrainer) {
         WakeTrainingView(
