@@ -82,11 +82,20 @@ public enum ReplyLanguageChoice: String, Codable, Equatable, Sendable {
 // MARK: - Enrollment prompts (audio is discarded)
 
 public enum EnrollmentCue {
-  public static let duration: TimeInterval = 8
+  /// Success needs this much voiced audio, not this much wall-clock time.
+  public static let minVoiced: TimeInterval = 5
+  /// Give up after this long even if the room has pauses.
+  public static let maxElapsed: TimeInterval = 20
 
   public static func prompt(elapsed: TimeInterval) -> String {
     if elapsed < 3 { return "Say: This is Jorge. I work with irrigation and water." }
-    if elapsed < 6 { return "Keep going in your normal voice." }
+    if elapsed < 8 { return "Keep going in your normal voice." }
+    return "Almost done."
+  }
+
+  public static func prompt(voiced: TimeInterval) -> String {
+    if voiced < 1.5 { return "Say: This is Jorge. I work with irrigation and water." }
+    if voiced < 4 { return "Keep going in your normal voice." }
     return "Almost done."
   }
 }

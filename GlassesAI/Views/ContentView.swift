@@ -45,7 +45,7 @@ struct ContentView: View {
         }
       }
       .sheet(isPresented: $showSettings, onDismiss: { assist.reloadProfileNote() }) {
-        SettingsView().environmentObject(assistant)
+        SettingsView().environmentObject(assistant).environmentObject(assist)
       }
       .sheet(isPresented: $showPunchLists) { PunchListsView() }
       .sheet(isPresented: Binding(get: { assistant.shareURL != nil }, set: { if !$0 { assistant.shareURL = nil } })) {
@@ -296,7 +296,13 @@ struct ContentView: View {
         Text(banner).font(.caption).foregroundStyle(.orange)
       }
       Text(assist.enrollmentNote).font(.caption).foregroundStyle(.secondary)
-      if assist.isRunning {
+      if assist.enrollingActive || !assist.enrollmentMessage.isEmpty {
+        ProgressView(value: assist.enrollmentProgress)
+        Text(assist.enrollmentMessage)
+          .font(.caption)
+          .foregroundStyle(assist.enrollmentMessage.contains("try again") || assist.enrollmentMessage.contains("didn't") ? .red : .secondary)
+      }
+      if !assist.enrollmentNote.hasPrefix("Voice enrolled") || assist.isRunning {
         Button(assist.enrollmentNote.hasPrefix("Voice enrolled") ? "Re-enroll my voice" : "Enroll my voice") {
           assist.enrollVoice()
         }
@@ -470,16 +476,24 @@ private struct AssistDebugView: View {
 
   var body: some View {
     NavigationStack {
-      List(assist.timings) { item in
-        VStack(alignment: .leading, spacing: 4) {
-          Text(item.question).lineLimit(2)
-          Text("\(item.path)  detect \(item.detectMs) ms · answer \(item.answerMs) ms · speak \(item.speakMs) ms")
-            .font(.caption.monospacedDigit())
-        }
-      }
-      .overlay {
+      List {
         if assist.timings.isEmpty {
           Text("No timed answers yet.").foregroundStyle(.secondary)
+        }
+        ForEach(assist.timings) { item in
+          VStack(alignment: .leading, spacing: 4) {
+            Text(item.question).lineLimit(2)
+            Text("\(item.path)  detect \(item.detectMs) ms · answer \(item.answerMs) ms · speak \(item.speakMs) ms")
+              .font(.caption.monospacedDigit())
+          }
+        }
+        Section("Audio") {
+          if assist.audioLog.isEmpty {
+            Text("No audio log yet.").foregroundStyle(.secondary)
+          }
+          ForEach(Array(assist.audioLog.enumerated()), id: \.offset) { _, line in
+            Text(line).font(.caption2)
+          }
         }
       }
       .navigationTitle("Timing")

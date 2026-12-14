@@ -110,7 +110,8 @@ final class ConversationAssistV130Tests: XCTestCase {
     XCTAssertGreaterThan(steady, 0.8)
     XCTAssertLessThan(shaky, steady)
     XCTAssertEqual(EnrollmentCue.prompt(elapsed: 1).contains("Jorge"), true)
-    XCTAssertEqual(EnrollmentCue.duration, 8)
+    XCTAssertEqual(EnrollmentCue.minVoiced, 5)
+    XCTAssertEqual(EnrollmentCue.maxElapsed, 20)
     let legacy = #"{"meanPitchHz":120,"pitchSpreadHz":4,"sampleCount":6}"#.data(using: .utf8)!
     let profile = try JSONDecoder().decode(VoiceProfile.self, from: legacy)
     XCTAssertEqual(profile.meanPitchHz, 120)

@@ -37,6 +37,9 @@ final class ConversationAssistCoordinator: ObservableObject {
   @Published var showConsent = false
   @Published var log: [LogLine] = []
   @Published var enrollmentNote = "Voice profile not enrolled — pitch match is off until you enroll."
+  @Published var enrollmentProgress: Double = 0
+  @Published var enrollmentMessage = ""
+  @Published var audioLog: [String] = []
   @Published var timings: [AssistTiming] = []
   @Published var history: [AssistHistoryEntry] = []
   @Published var routeBanner: String?
@@ -48,7 +51,8 @@ final class ConversationAssistCoordinator: ObservableObject {
     }
   }
 
-  private let engine = AVAudioEngine()
+  private var enrollmentTask: Task<Void, Never>?
+  private var resumeAssistAfterEnroll = false
   private let speaker = Speaker()
   private var client = ChatClient()
   private let meter = LevelMeter()
@@ -61,9 +65,6 @@ final class ConversationAssistCoordinator: ObservableObject {
   private var recognitionTask: SFSpeechRecognitionTask?
   private var recognizerLocale = "en-US"
   private var lastConfidence = 0.0
-  private var tapInstalled = false
-  private var tapConverter: AVAudioConverter?
-  private var tapTargetFormat: AVAudioFormat?
   private var observers: [NSObjectProtocol] = []
   private var loopTask: Task<Void, Never>?
   private var speakGeneration = 0
@@ -72,8 +73,8 @@ final class ConversationAssistCoordinator: ObservableObject {
   private var lastLanguage = "en"
   private var lastHandledNorm = ""
   private var lastHandledAt = Date.distantPast
-  private var enrolling = false
-  private var enrollmentStarted = Date.distantPast
+  private(set) var enrolling = false
+  var enrollingActive: Bool { enrolling }
   private var taskEnded = false
   private var lastRestart = Date.distantPast
   private var heldForInterruption = false
@@ -146,6 +147,7 @@ final class ConversationAssistCoordinator: ObservableObject {
       note(statusLabel)
       return
     }
+    AudioCapture.shared.forceReset()
     session += 1
     let token = session
     transcript.clear()
@@ -158,6 +160,8 @@ final class ConversationAssistCoordinator: ObservableObject {
 
   func stop(reason: String = "stopped") {
     session += 1
+    enrolling = false
+    enrollmentTask?.cancel()
     note("Conversation Assist stopped — \(reason)")
     loopTask?.cancel()
     loopTask = nil
@@ -187,12 +191,25 @@ final class ConversationAssistCoordinator: ObservableObject {
   }
 
   func enrollVoice() {
-    guard isRunning, !enrolling else { return }
-    enrolling = true
-    enrollmentStarted = Date()
-    samples.clear()
-    statusLabel = "Learning your voice — speak for a few seconds"
-    note("Voice enrollment started. Audio is not saved.")
+    guard !enrolling else { return }
+    enrollmentTask?.cancel()
+    enrollmentTask = Task { await self.runEnrollment() }
+  }
+
+  func resetAudioSettings() {
+    var prefs = MeetingPreferences.load()
+    prefs.preferredDevice = .automatic
+    prefs.save()
+    if let data = UserDefaults.standard.data(forKey: ConversationAssistKeys.voiceProfile),
+       AudioStartup.isCorruptProfile(data) {
+      ConversationAssistSettings.clearVoiceProfile()
+    }
+    AudioCapture.shared.forceReset()
+    appendAudioLog("Reset audio settings. Preferred device is automatic. No sample rate or buffer is forced.")
+    if phase == .failed {
+      statusLabel = "Audio settings reset. Tap Start."
+    }
+    reloadProfileNote()
   }
 
   func scenePhaseDidChange(_ scene: ScenePhase) {
@@ -200,7 +217,7 @@ final class ConversationAssistCoordinator: ObservableObject {
     if scene != .active { BackgroundAudioKeeper.shared.start() }
     let name = scene == .active ? "foreground" : scene == .background ? "background" : "inactive"
     note("App \(name) — Conversation Assist keeps the mic session up")
-    if scene == .active, !engine.isRunning {
+    if scene == .active, !AudioCapture.shared.isRunning {
       Task { await self.recoverAudio(reason: "returned to the foreground") }
     }
   }
@@ -215,7 +232,7 @@ final class ConversationAssistCoordinator: ObservableObject {
       let snap = try AudioRoute.configure(allowPhoneFallback: settings.allowPhoneMic, preferred: MeetingPreferences.load().preferredDevice)
       routeSummary = snap.summary
       BackgroundAudioKeeper.shared.start()
-      try installTapAndStart()
+      try await installTapAndStart()
       beginRecognition(locale: "en-US")
       guard session == token, phase != .failed else { return }
       observeRouteChanges()
@@ -230,7 +247,9 @@ final class ConversationAssistCoordinator: ObservableObject {
       await monitor(token: token)
     } catch {
       guard session == token else { return }
-      fail(error.localizedDescription)
+      let ns = error as NSError
+      appendAudioLog(AudioStartup.debugLine(domain: ns.domain, code: ns.code, description: ns.localizedDescription))
+      fail(AudioStartup.friendlyMessage(domain: ns.domain, code: ns.code))
     }
   }
 
@@ -247,11 +266,7 @@ final class ConversationAssistCoordinator: ObservableObject {
       let dt = now.timeIntervalSince(lastTick)
       lastTick = now
 
-      if enrolling {
-        statusLabel = EnrollmentCue.prompt(elapsed: now.timeIntervalSince(enrollmentStarted))
-        if now.timeIntervalSince(enrollmentStarted) >= EnrollmentCue.duration { finishEnrollment() }
-        continue
-      }
+      if enrolling { continue }
       if phase == .thinking || phase == .speaking || now < ignoreAudioUntil { continue }
 
       let rms = Double(meter.get())
@@ -262,7 +277,7 @@ final class ConversationAssistCoordinator: ObservableObject {
       gate = next
       if phase == .paused { continue }
 
-      if !engine.isRunning {
+      if !AudioCapture.shared.isRunning {
         await recoverAudio(reason: "engine stopped")
         taskStarted = Date()
         lastChange = Date()
@@ -655,24 +670,104 @@ final class ConversationAssistCoordinator: ObservableObject {
     beginRecognition(locale: recognizerLocale)
   }
 
-  private func finishEnrollment() {
-    enrolling = false
-    let snap = samples.snapshot()
+  private func appendAudioLog(_ line: String) {
+    audioLog.insert(line, at: 0)
+    if audioLog.count > 30 { audioLog.removeLast(audioLog.count - 30) }
+    note(line)
+  }
+
+  private func runEnrollment() async {
+    resumeAssistAfterEnroll = isRunning && phase != .failed
+    enrolling = true
+    enrollmentProgress = 0
+    enrollmentMessage = EnrollmentCue.prompt(voiced: 0)
+    statusLabel = enrollmentMessage
+    freezeRecognizer()
     samples.clear()
-    let readings = PitchEstimate.readings(samples: snap.samples, sampleRate: snap.rate)
-    if let profile = PitchEstimate.profile(from: readings) {
+    appendAudioLog("Enrollment started. \(resumeAssistAfterEnroll ? "Conversation Assist capture is paused." : "Starting the microphone for enrollment.")")
+    if !resumeAssistAfterEnroll || !AudioCapture.shared.isRunning {
+      do {
+        let meter = self.meter
+        let samples = self.samples
+        try await AudioCapture.shared.start(
+          owner: .enrollment,
+          allowPhone: AppSettings.load().allowPhoneMic,
+          preferred: MeetingPreferences.load().preferredDevice,
+          onPCM: { floats, rate in
+            meter.set(Self.rms(floats))
+            samples.setRate(rate)
+            samples.append(floats)
+          },
+          onSpeech: { _ in },
+          log: { self.appendAudioLog($0) }
+        )
+      } catch {
+        let ns = error as NSError
+        appendAudioLog(AudioStartup.debugLine(domain: ns.domain, code: ns.code, description: ns.localizedDescription))
+        enrollmentMessage = AudioStartup.friendlyMessage(domain: ns.domain, code: ns.code)
+        statusLabel = enrollmentMessage
+        enrolling = false
+        return
+      }
+    }
+    var progress = EnrollmentSession()
+    var seen = 0
+    while !Task.isCancelled && enrolling {
+      try? await Task.sleep(nanoseconds: 200_000_000)
+      guard enrolling else { return }
+      let snap = samples.snapshot()
+      let rate = snap.rate > 1 ? snap.rate : 16_000
+      let phaseResult: EnrollmentSession.Phase
+      if snap.samples.count > seen {
+        let chunk = Array(snap.samples[seen..<snap.samples.count])
+        seen = snap.samples.count
+        phaseResult = progress.advance(
+          dt: Double(chunk.count) / rate,
+          rms: Double(Self.rms(chunk)),
+          pitchHz: PitchEstimate.fundamentalHz(samples: chunk, sampleRate: rate))
+      } else {
+        phaseResult = progress.advance(dt: 0.2, rms: 0, pitchHz: nil)
+      }
+      if applyEnrollment(phaseResult) { break }
+    }
+  }
+
+  private func applyEnrollment(_ phaseResult: EnrollmentSession.Phase) -> Bool {
+    switch phaseResult {
+    case .collecting(let voiced, let fraction):
+      enrollmentProgress = fraction
+      enrollmentMessage = "\(EnrollmentCue.prompt(voiced: voiced)) \(Int(voiced.rounded()))s of \(Int(EnrollmentCue.minVoiced))s"
+      statusLabel = enrollmentMessage
+      return false
+    case .success(let profile):
       var settings = ConversationAssistSettings.load()
       settings.voiceProfile = profile
       settings.save()
       reloadProfileNote()
-      note(String(format: "Voice enrolled, pitch about %.0f Hz, confidence %d%%. The audio was discarded.", profile.meanPitchHz, Int((profile.confidence * 100).rounded())))
-    } else {
-      note("Couldn't hear a clear voice. Try again closer to the glasses mic.")
+      enrollmentProgress = 1
+      enrollmentMessage = String(format: "Voice enrolled, %.0f Hz, %d%% confidence.", profile.meanPitchHz, Int((profile.confidence * 100).rounded()))
+      statusLabel = enrollmentMessage
+      appendAudioLog(enrollmentMessage + " The recording was discarded.")
+      finishEnrollmentCapture()
+      return true
+    case .failed(let reason):
+      enrollmentMessage = reason.message
+      statusLabel = reason.message
+      appendAudioLog(reason.message)
+      finishEnrollmentCapture()
+      return true
     }
-    if isRunning {
+  }
+
+  private func finishEnrollmentCapture() {
+    let resume = resumeAssistAfterEnroll
+    enrolling = false
+    resumeAssistAfterEnroll = false
+    if resume && isRunning {
       phase = .listening
-      statusLabel = "Listening"
       beginRecognition(locale: recognizerLocale)
+    } else {
+      AudioCapture.shared.stop(owner: .enrollment)
     }
   }
 
@@ -715,6 +810,7 @@ final class ConversationAssistCoordinator: ObservableObject {
   }
 
   private func beginRecognition(locale: String) {
+    if enrolling { return }
     samples.clear()
     freezeRecognizer()
     guard isRunning else { return }
@@ -787,43 +883,24 @@ final class ConversationAssistCoordinator: ObservableObject {
 
   // MARK: - Audio. Samples never leave this process.
 
-  private func installTapAndStart() throws {
-    let input = engine.inputNode
-    let format = input.outputFormat(forBus: 0)
-    guard format.sampleRate > 0, format.channelCount > 0 else { throw AssistListenError.noAudioInput }
-    if tapInstalled {
-      input.removeTap(onBus: 0)
-      tapInstalled = false
-    }
-    let targetRate = max(16_000, format.sampleRate)
-    let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: targetRate, channels: 1, interleaved: false)
-    tapTargetFormat = target
-    if let target, abs(format.sampleRate - target.sampleRate) > 1 || format.channelCount != 1 {
-      tapConverter = AVAudioConverter(from: format, to: target)
-    } else {
-      tapConverter = nil
-    }
-    samples.setRate(target?.sampleRate ?? format.sampleRate)
+  private func installTapAndStart() async throws {
     let meter = self.meter
     let samples = self.samples
     let box = self.requestBox
-    let converter = tapConverter
-    let targetFmt = tapTargetFormat
-    input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-      let audio: AVAudioPCMBuffer
-      if let converter, let targetFmt, let converted = Self.convert(buffer, with: converter, to: targetFmt) {
-        audio = converted
-      } else {
-        audio = buffer
+    try await AudioCapture.shared.start(
+      owner: .assist,
+      allowPhone: AppSettings.load().allowPhoneMic,
+      preferred: MeetingPreferences.load().preferredDevice,
+      onPCM: { floats, rate in
+        meter.set(Self.rms(floats))
+        samples.setRate(rate)
+        samples.append(floats)
+      },
+      onSpeech: { buffer in box.append(buffer) },
+      log: { line in
+        Task { @MainActor in ConversationAssistLog.shared.add(line) }
       }
-      let floats = Self.floats(from: audio)
-      meter.set(Self.rms(floats))
-      samples.append(floats)
-      box.append(audio)
-    }
-    tapInstalled = true
-    engine.prepare()
-    try engine.start()
+    )
   }
 
   private func updateRouteBanner(_ snap: AudioRoute.Snapshot? = nil) {
@@ -857,7 +934,7 @@ final class ConversationAssistCoordinator: ObservableObject {
     case .hold:
       heldForInterruption = true
       freezeRecognizer()
-      samples.clear()
+      if !enrolling { samples.clear() }
       liveLine = ""
       if isRunning {
         phase = .paused
@@ -883,9 +960,12 @@ final class ConversationAssistCoordinator: ObservableObject {
     }
     updateRouteBanner(snap)
     BackgroundAudioKeeper.shared.start()
-    if !engine.isRunning {
-      do { try installTapAndStart() } catch {
-        note("Mic didn't come back: \(error.localizedDescription)")
+    if enrolling { return }
+    if !AudioCapture.shared.isRunning {
+      do { try await installTapAndStart() } catch {
+        let ns = error as NSError
+        appendAudioLog(AudioStartup.debugLine(domain: ns.domain, code: ns.code, description: ns.localizedDescription))
+        note(AudioStartup.friendlyMessage(domain: ns.domain, code: ns.code))
         return
       }
     }
@@ -927,14 +1007,11 @@ final class ConversationAssistCoordinator: ObservableObject {
 
   private func tearDownAudio() {
     freezeRecognizer()
-    samples.clear()
+    if !enrolling { samples.clear() }
     observers.forEach { NotificationCenter.default.removeObserver($0) }
     observers.removeAll()
-    if tapInstalled {
-      engine.inputNode.removeTap(onBus: 0)
-      tapInstalled = false
-    }
-    if engine.isRunning { engine.stop() }
+    AudioCapture.shared.stop(owner: .assist)
+    AudioCapture.shared.stop(owner: .enrollment)
     BackgroundAudioKeeper.shared.stop()
     AudioRoute.deactivate()
     statusDetailLanguage = ""
@@ -959,37 +1036,6 @@ final class ConversationAssistCoordinator: ObservableObject {
     return (sum / Float(samples.count)).squareRoot()
   }
 
-  private static func floats(from buffer: AVAudioPCMBuffer) -> [Float] {
-    let n = Int(buffer.frameLength)
-    guard n > 0 else { return [] }
-    if let ch = buffer.floatChannelData {
-      return Array(UnsafeBufferPointer(start: ch[0], count: n))
-    }
-    if let ch = buffer.int16ChannelData {
-      let ptr = ch[0]
-      return (0..<n).map { Float(ptr[$0]) / Float(Int16.max) }
-    }
-    return []
-  }
-
-  private static func convert(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter, to format: AVAudioFormat) -> AVAudioPCMBuffer? {
-    let ratio = format.sampleRate / buffer.format.sampleRate
-    let frames = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up) + 16)
-    guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
-    var supplied = false
-    var err: NSError?
-    let status = converter.convert(to: out, error: &err) { _, outStatus in
-      if supplied {
-        outStatus.pointee = .noDataNow
-        return nil
-      }
-      supplied = true
-      outStatus.pointee = .haveData
-      return buffer
-    }
-    if status == .error { return nil }
-    return out.frameLength > 0 ? out : nil
-  }
 }
 
 private enum AssistListenError: LocalizedError {

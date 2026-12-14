@@ -352,6 +352,14 @@ public enum OwnerSpeech {
 // MARK: - Pitch (enrollment). Audio samples are not stored; only the profile numbers are.
 
 public enum PitchEstimate {
+  /// Bluetooth HFP is often 8 or 16 kHz and noisy. A pure 16 kHz recording still clears the
+  /// higher bar; narrowband audio is accepted with a lower autocorrelation peak.
+  public static func correlationFloor(sampleRate: Double) -> Double {
+    if sampleRate < 12_000 { return 0.20 }
+    if sampleRate <= 16_000 { return 0.28 }
+    return 0.45
+  }
+
   /// Normalized autocorrelation. Returns nil for silence or unvoiced noise.
   public static func fundamentalHz(samples: [Float], sampleRate: Double) -> Double? {
     guard samples.count >= 512, sampleRate > 1_000 else { return nil }
@@ -387,7 +395,7 @@ public enum PitchEstimate {
         bestLag = lag
       }
     }
-    guard best >= 0.45 else { return nil }
+    guard best >= Self.correlationFloor(sampleRate: sampleRate) else { return nil }
     // The shortest local peak near the best score is the fundamental. A looser
     // "any lag above 90%" check locks onto a side lobe (140 Hz heard as ~150).
     let threshold = best * 0.97
@@ -852,9 +860,12 @@ public struct ConversationAssistSettings: Equatable, Sendable {
       volume = clampedVolume(d.double(forKey: ConversationAssistKeys.volume))
     }
     var profile: VoiceProfile?
-    if let data = d.data(forKey: ConversationAssistKeys.voiceProfile),
-       let decoded = try? JSONDecoder().decode(VoiceProfile.self, from: data) {
-      profile = decoded
+    if let data = d.data(forKey: ConversationAssistKeys.voiceProfile) {
+      if let decoded = try? JSONDecoder().decode(VoiceProfile.self, from: data) {
+        profile = decoded
+      } else if AudioStartup.isCorruptProfile(data) {
+        d.removeObject(forKey: ConversationAssistKeys.voiceProfile)
+      }
     }
     let chime = d.object(forKey: ConversationAssistKeys.chime) == nil ? true : d.bool(forKey: ConversationAssistKeys.chime)
     let smallTalk = SmallTalkPolicy(rawValue: d.string(forKey: ConversationAssistKeys.smallTalk) ?? "") ?? .ignore

@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
   @Environment(\.dismiss) private var dismiss
   @EnvironmentObject var assistant: AssistantCoordinator
+  @EnvironmentObject var assist: ConversationAssistCoordinator
 
   @AppStorage(Keys.provider) private var providerRaw = Defaults.provider
   @AppStorage(Keys.wakePhrase) private var wakePhrase = Defaults.wakePhrase
@@ -265,6 +266,10 @@ struct SettingsView: View {
             ForEach(PreferredAudioDevice.allCases, id: \.rawValue) { Text($0.displayName).tag($0.rawValue) }
           }
           Text("Works with Meta glasses, AirPods, wired EarPods, any Bluetooth headset, or the iPhone microphone. The status line names whatever is actually connected. Headset play/pause repeats the last Conversation Assist answer. A2DP is still not requested, because it drops the microphone.")
+          Button("Reset audio settings") {
+            preferredDevice = PreferredAudioDevice.automatic.rawValue
+            assist.resetAudioSettings()
+          }
             .font(.footnote).foregroundStyle(.secondary)
         }
 

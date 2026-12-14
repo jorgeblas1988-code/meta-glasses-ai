@@ -39,20 +39,82 @@ enum AudioRoute {
     return options
   }
 
+  /// Drops hardware preferences and preferred input if the first setup throws (often -50 on HFP).
+  @discardableResult
+  static func configureResilient(
+    allowPhoneFallback: Bool,
+    preferred: PreferredAudioDevice,
+    log: (String) -> Void
+  ) throws -> Snapshot {
+    clearHardwarePreferences(log: log)
+    let attempts: [(String, PreferredAudioDevice, AVAudioSession.CategoryOptions)] = [
+      ("playAndRecord + Bluetooth HFP + preferred input", preferred, [.allowBluetoothHFP, .mixWithOthers]),
+      ("playAndRecord + Bluetooth HFP, no preferred input", .automatic, [.allowBluetoothHFP, .mixWithOthers]),
+      ("playAndRecord default mode only", .automatic, []),
+    ]
+    var last: Error?
+    for attempt in attempts {
+      do {
+        let snap = try applySession(
+          allowPhoneFallback: allowPhoneFallback,
+          preferred: attempt.1,
+          options: attempt.2,
+          applyPreferred: attempt.1 != .automatic,
+          requireHeadset: false
+        )
+        log("Audio session OK: \(attempt.0)")
+        return snap
+      } catch {
+        last = error
+        let ns = error as NSError
+        log("\(attempt.0) failed: \(AudioStartup.debugLine(domain: ns.domain, code: ns.code, description: ns.localizedDescription))")
+      }
+    }
+    throw last ?? RouteError.glassesMicUnavailable
+  }
+
+  /// Never sets a preferred sample rate, buffer, or channel count. Those values stick for this
+  /// process and make Bluetooth HFP installTap throw -50.
+  static func clearHardwarePreferences(log: (String) -> Void) {
+    log(AudioStartup.attemptNames[0])
+    let session = AVAudioSession.sharedInstance()
+    // Do not call setPreferredSampleRate / setPreferredIOBufferDuration /
+    // setPreferredInputNumberOfChannels. 0 and other guesses are -50 on HFP.
+    try? session.setPreferredInput(nil)
+  }
+
   @discardableResult
   static func configure(allowPhoneFallback: Bool, preferred: PreferredAudioDevice = .automatic) throws -> Snapshot {
     let session = AVAudioSession.sharedInstance()
     let glassesHFP = session.availableInputs?.contains(where: { $0.portType == .bluetoothHFP }) ?? false
-    try session.setCategory(.playAndRecord, mode: .default, options: options(allowPhoneFallback: allowPhoneFallback, glassesHFPAvailable: glassesHFP))
+    return try applySession(
+      allowPhoneFallback: allowPhoneFallback,
+      preferred: preferred,
+      options: options(allowPhoneFallback: allowPhoneFallback, glassesHFPAvailable: glassesHFP),
+      applyPreferred: true,
+      requireHeadset: !allowPhoneFallback
+    )
+  }
+
+  /// Mode is always `.default`. `.voiceChat` and `.measurement` plus A2DP throw -50 on HFP.
+  private static func applySession(
+    allowPhoneFallback: Bool,
+    preferred: PreferredAudioDevice,
+    options: AVAudioSession.CategoryOptions,
+    applyPreferred: Bool,
+    requireHeadset: Bool
+  ) throws -> Snapshot {
+    let session = AVAudioSession.sharedInstance()
+    try session.setCategory(.playAndRecord, mode: .default, options: options)
     try session.setActive(true)
-    try session.overrideOutputAudioPort(.none)
-    try preferInput(session, preferred: preferred)
-    var snap = snapshot()
-    if AudioOutputGuard.needsReroute(outputPortType: snap.outputType, glassesConnected: snap.glassesConnected || snap.externalInputActive) {
-      snap = try reassert(allowPhoneFallback: allowPhoneFallback, preferred: preferred, reason: "output was the phone speaker")
-      snap.reroutedFromSpeaker = true
+    try? session.overrideOutputAudioPort(.none)
+    if applyPreferred {
+      try preferInput(session, preferred: preferred)
     }
-    if !snap.externalInputActive && !allowPhoneFallback { throw RouteError.glassesMicUnavailable }
+    let snap = snapshot()
+    if requireHeadset && !snap.externalInputActive && !allowPhoneFallback {
+      throw RouteError.glassesMicUnavailable
+    }
     return snap
   }
 

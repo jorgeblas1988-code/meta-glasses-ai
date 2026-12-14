@@ -17,13 +17,11 @@ final class MeetingCoordinator: ObservableObject {
   @Published var showIdlePrompt = false
   @Published var capturePaused = false
 
-  private let engineAudio = AVAudioEngine()
   private let client = ChatClient()
   private let requestBox = MeetingRequestBox()
   private var recognition: SFSpeechRecognitionTask?
   private var request: SFSpeechAudioBufferRecognitionRequest?
   private var locale = "en-US"
-  private var tapInstalled = false
   private var observers: [NSObjectProtocol] = []
   private var loop: Task<Void, Never>?
   private var ownMic = false
@@ -143,7 +141,7 @@ final class MeetingCoordinator: ObservableObject {
       let preferred = MeetingPreferences.load().preferredDevice
       let snap = try AudioRoute.configure(allowPhoneFallback: AppSettings.load().allowPhoneMic, preferred: preferred)
       applyDevice(snap)
-      try installTap()
+      try await installTap()
       beginRecognition()
       ownMic = true
       statusLabel = "Recording meeting"
@@ -168,7 +166,8 @@ final class MeetingCoordinator: ObservableObject {
         }
       }
     } catch {
-      statusLabel = error.localizedDescription
+      let ns = error as NSError
+      statusLabel = AudioStartup.friendlyMessage(domain: ns.domain, code: ns.code)
     }
   }
 
@@ -178,27 +177,21 @@ final class MeetingCoordinator: ObservableObject {
     recognition = nil
     request = nil
     requestBox.set(nil)
-    if tapInstalled {
-      engineAudio.inputNode.removeTap(onBus: 0)
-      tapInstalled = false
-    }
-    if engineAudio.isRunning { engineAudio.stop() }
+    AudioCapture.shared.stop(owner: .meeting)
     ownMic = false
     liveLine = ""
   }
 
-  private func installTap() throws {
-    let input = engineAudio.inputNode
-    let format = input.outputFormat(forBus: 0)
-    guard format.sampleRate > 0, format.channelCount > 0 else { throw AudioRoute.RouteError.glassesMicUnavailable }
-    if tapInstalled { input.removeTap(onBus: 0) }
+  private func installTap() async throws {
     let box = requestBox
-    input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-      box.append(buffer)
-    }
-    tapInstalled = true
-    engineAudio.prepare()
-    try engineAudio.start()
+    try await AudioCapture.shared.start(
+      owner: .meeting,
+      allowPhone: AppSettings.load().allowPhoneMic,
+      preferred: MeetingPreferences.load().preferredDevice,
+      onPCM: { _, _ in },
+      onSpeech: { buffer in box.append(buffer) },
+      log: { _ in }
+    )
   }
 
   private func beginRecognition() {
