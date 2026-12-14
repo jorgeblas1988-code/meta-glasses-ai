@@ -31,7 +31,8 @@ public enum ChatPayload {
     question: String,
     imageJPEG: Data?,
     imageDetail: String,
-    reasoningEffort: String?
+    reasoningEffort: String?,
+    stream: Bool = false
   ) throws -> Data {
     var messages: [[String: Any]] = []
     let sys = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -51,7 +52,7 @@ public enum ChatPayload {
       messages.append(["role": "user", "content": question])
     }
 
-    var body: [String: Any] = ["model": model, "messages": messages, "stream": false]
+    var body: [String: Any] = ["model": model, "messages": messages, "stream": stream]
     if let effort = reasoningEffort?.trimmingCharacters(in: .whitespaces), !effort.isEmpty {
       body["reasoning_effort"] = effort
     }

@@ -32,6 +32,9 @@ struct SettingsView: View {
   @AppStorage(ConversationAssistKeys.workContext) private var assistWorkContext = ""
   @AppStorage(ConversationAssistKeys.volume) private var assistVolume = ConversationAssistSettings.defaultVolume
   @AppStorage(ConversationAssistKeys.chime) private var assistChime = true
+  @AppStorage(ConversationAssistKeys.smallTalk) private var assistSmallTalk = SmallTalkPolicy.ignore.rawValue
+  @AppStorage(ConversationAssistKeys.replyLanguage) private var assistReplyLanguage = ReplyLanguageChoice.asker.rawValue
+  @AppStorage(ConversationAssistKeys.saveHistory) private var assistSaveHistory = false
   @State private var hasVoiceProfile = false
   @State private var showJBQRScanner = false
   @State private var pendingJBQRCode: String?
@@ -231,6 +234,19 @@ struct SettingsView: View {
             Slider(value: $assistVolume, in: ConversationAssistSettings.minVolume...ConversationAssistSettings.maxVolume, step: 0.05)
           }
           Toggle("Soft chime before the answer", isOn: $assistChime)
+          Picker("Small talk", selection: $assistSmallTalk) {
+            Text("Ignore").tag(SmallTalkPolicy.ignore.rawValue)
+            Text("Brief reply").tag(SmallTalkPolicy.brief.rawValue)
+          }
+          Text("“How are you?” and “¿qué tal?” can be ignored or get a one-line reply. Real questions are unchanged.")
+            .font(.footnote).foregroundStyle(.secondary)
+          Picker("Answer language", selection: $assistReplyLanguage) {
+            Text("Asker’s language").tag(ReplyLanguageChoice.asker.rawValue)
+            Text("Always English").tag(ReplyLanguageChoice.english.rawValue)
+          }
+          Toggle("Keep session history on this phone", isOn: $assistSaveHistory)
+          Text("History is the question and answer text only. Audio is never saved. Turn this off and use Clear all on the history screen to drop it.")
+            .font(.footnote).foregroundStyle(.secondary)
           Text("Conversation Assist is separate from the wake word. It whispers through the glasses with the Grok voice selected above, at this volume. Your voice profile, if you enroll one on the main screen, is a pitch number only — the recording is discarded.")
             .font(.footnote).foregroundStyle(.secondary)
           if hasVoiceProfile {

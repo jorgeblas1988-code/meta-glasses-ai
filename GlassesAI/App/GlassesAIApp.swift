@@ -15,9 +15,25 @@ struct GlassesAIApp: App {
       NSLog("[GlassesAI] Wearables.configure failed: \(error)")
     }
     let g = GlassesManager()
+    let assist = ConversationAssistCoordinator()
+    let assistant = AssistantCoordinator(glasses: g)
     _glasses = StateObject(wrappedValue: g)
-    _assistant = StateObject(wrappedValue: AssistantCoordinator(glasses: g))
-    _assist = StateObject(wrappedValue: ConversationAssistCoordinator())
+    _assistant = StateObject(wrappedValue: assistant)
+    _assist = StateObject(wrappedValue: assist)
+    AssistCommandBus.handle = { [weak assist, weak assistant] command in
+      guard let assist else { return }
+      switch command {
+      case .start:
+        if assistant?.state.isRunning == true || assistant?.punchListActive == true {
+          assistant?.stop()
+        }
+        assist.startFromShortcut()
+      case .stop:
+        if assist.isRunning { assist.stop(reason: "shortcut") }
+      case .repeatLast:
+        assist.repeatLast()
+      }
+    }
   }
 
   @Environment(\.scenePhase) private var scenePhase
@@ -28,7 +44,10 @@ struct GlassesAIApp: App {
         .environmentObject(glasses)
         .environmentObject(assistant)
         .environmentObject(assist)
-        .onOpenURL { url in glasses.handle(url: url) }   // Meta AI -> app callback (registration / permissions)
+        .onOpenURL { url in
+          if assist.handleAssistURL(url) { return }
+          glasses.handle(url: url)   // Meta AI -> app callback (registration / permissions)
+        }
         .onChange(of: scenePhase) { _, phase in
           assistant.scenePhaseDidChange(phase)
           assist.scenePhaseDidChange(phase)

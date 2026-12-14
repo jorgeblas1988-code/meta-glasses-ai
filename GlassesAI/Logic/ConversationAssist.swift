@@ -252,15 +252,56 @@ public enum RepeatCommand {
 
 // MARK: - Owner speech
 
-public struct VoiceProfile: Codable, Equatable, Sendable {
+public struct VoiceProfile: Equatable, Sendable {
   public var meanPitchHz: Double
   public var pitchSpreadHz: Double
   public var sampleCount: Int
+  /// 0...1 from how steady the pitch was and how many voiced windows were heard. Not audio.
+  public var confidence: Double
 
-  public init(meanPitchHz: Double, pitchSpreadHz: Double, sampleCount: Int) {
+  public init(meanPitchHz: Double, pitchSpreadHz: Double, sampleCount: Int, confidence: Double? = nil) {
     self.meanPitchHz = meanPitchHz
     self.pitchSpreadHz = pitchSpreadHz
     self.sampleCount = sampleCount
+    self.confidence = confidence ?? EnrollmentScore.confidence(
+      meanHz: meanPitchHz, spreadHz: pitchSpreadHz, sampleCount: sampleCount)
+  }
+}
+
+extension VoiceProfile: Codable {
+  private enum CodingKeys: String, CodingKey {
+    case meanPitchHz, pitchSpreadHz, sampleCount, confidence
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    meanPitchHz = try c.decode(Double.self, forKey: .meanPitchHz)
+    pitchSpreadHz = try c.decode(Double.self, forKey: .pitchSpreadHz)
+    sampleCount = try c.decode(Int.self, forKey: .sampleCount)
+    if let stored = try c.decodeIfPresent(Double.self, forKey: .confidence) {
+      confidence = stored
+    } else {
+      confidence = EnrollmentScore.confidence(meanHz: meanPitchHz, spreadHz: pitchSpreadHz, sampleCount: sampleCount)
+    }
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(meanPitchHz, forKey: .meanPitchHz)
+    try c.encode(pitchSpreadHz, forKey: .pitchSpreadHz)
+    try c.encode(sampleCount, forKey: .sampleCount)
+    try c.encode(confidence, forKey: .confidence)
+  }
+}
+
+/// Pitch-profile quality. A tight pitch over several windows scores higher. Audio is not kept.
+public enum EnrollmentScore {
+  public static func confidence(meanHz: Double, spreadHz: Double, sampleCount: Int) -> Double {
+    guard sampleCount >= 2, meanHz > 1 else { return 0 }
+    let ratio = max(0, spreadHz) / meanHz
+    let stability = max(0, 1 - (ratio / 0.25))
+    let count = min(1, Double(sampleCount) / 8)
+    return min(1, max(0, (0.7 * stability) + (0.3 * count)))
   }
 }
 
@@ -391,7 +432,8 @@ public enum PitchEstimate {
     guard voiced.count >= 2 else { return nil }
     let mean = voiced.reduce(0, +) / Double(voiced.count)
     let variance = voiced.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(voiced.count)
-    return VoiceProfile(meanPitchHz: mean, pitchSpreadHz: variance.squareRoot(), sampleCount: voiced.count)
+    let spread = variance.squareRoot()
+    return VoiceProfile(meanPitchHz: mean, pitchSpreadHz: spread, sampleCount: voiced.count)
   }
 }
 
@@ -543,6 +585,8 @@ public enum AssistRoute: Equatable, Sendable {
   case contextOnly(speaker: String)
   case repeatLast
   case confirm(speaker: String, refineWithSTT: Bool)
+  /// Greeting or rhetorical line. Spoken only when Settings asks for a brief reply.
+  case briefReply(speaker: String, language: String, line: String)
 }
 
 public enum ConversationAssistRouter {
@@ -552,15 +596,32 @@ public enum ConversationAssistRouter {
     confidence: Double,
     pitchHz: Double?,
     profile: VoiceProfile?,
-    lastSpokenAnswer: String
+    lastSpokenAnswer: String,
+    hasContext: Bool = false,
+    smallTalk: SmallTalkPolicy = .ignore,
+    speaking: Bool = false
   ) -> AssistRoute {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.isEmpty { return .drop }
+    if trimmed.isEmpty || speaking { return .drop }
     if RepeatCommand.isRepeat(trimmed) { return .repeatLast }
     let speaker = OwnerSpeech.classify(
       text: trimmed, pitchHz: pitchHz, profile: profile, lastSpokenAnswer: lastSpokenAnswer)
     if speaker == .owner { return .contextOnly(speaker: speaker.rawValue) }
-    let hit = QuestionHeuristic.evaluate(trimmed)
+    if SmallTalk.isSmallTalk(trimmed) {
+      let guessed = QuestionHeuristic.evaluate(trimmed).language
+      let language = guessed.isEmpty ? (LanguageGuess.detect(trimmed) ?? "en") : guessed
+      switch smallTalk {
+      case .ignore:
+        return .contextOnly(speaker: speaker.rawValue)
+      case .brief:
+        return .briefReply(speaker: speaker.rawValue, language: language, line: SmallTalk.briefLine(language: language))
+      }
+    }
+    var hit = QuestionHeuristic.evaluate(trimmed)
+    if !hit.isQuestion, FollowUp.isFollowUp(trimmed, hasContext: hasContext) {
+      let language = LanguageGuess.detect(trimmed) ?? "en"
+      hit = QuestionHit(isQuestion: true, language: language)
+    }
     if !hit.isQuestion { return .contextOnly(speaker: speaker.rawValue) }
     let refine = TranscriptRoute.shouldRefine(
       text: trimmed, recognizerLocale: recognizerLocale, confidence: confidence)
@@ -619,7 +680,8 @@ public enum ConversationAssistPrompt {
   public static let confirmationSystem = """
   You decide whether the latest line is a real question or request directed at Jorge by someone else. \
   Jorge is the person wearing the glasses. His own speech is not a question for him. \
-  Statements, small talk, and questions Jorge himself is asking someone else are not. \
+  Statements, greetings, and questions Jorge himself is asking someone else are not. \
+  A short follow-up that only makes sense with the recent conversation still counts when it is directed at Jorge. \
   Reply with exactly YES en, YES es, or NO. Nothing else.
   """
 
@@ -674,6 +736,7 @@ public enum ConversationAssistPrompt {
     } else {
       text += " Jorge's work context: \(work). Use it when the question is about his work."
     }
+    text += " If this is a follow-up, use the recent conversation. Put the first sentence first, and make it complete on its own."
     if allowSearch {
       text += " Search only when the question needs a current fact. Then still answer in one or two spoken sentences, with no URLs and no source names."
     } else {
@@ -735,6 +798,10 @@ public enum ConversationAssistKeys {
   public static let chime = "conversationAssist.chime"
   public static let consentAccepted = "conversationAssist.consentAccepted"
   public static let voiceProfile = "conversationAssist.voiceProfile"
+  public static let smallTalk = "conversationAssist.smallTalk"
+  public static let replyLanguage = "conversationAssist.replyLanguage"
+  public static let saveHistory = "conversationAssist.saveHistory"
+  public static let history = "conversationAssist.history"
 }
 
 public struct ConversationAssistSettings: Equatable, Sendable {
@@ -747,19 +814,29 @@ public struct ConversationAssistSettings: Equatable, Sendable {
   public var playChime: Bool
   public var consentAccepted: Bool
   public var voiceProfile: VoiceProfile?
+  public var smallTalk: SmallTalkPolicy
+  public var replyLanguage: ReplyLanguageChoice
+  /// Text Q&A only. Off by default. Audio is never written.
+  public var saveHistory: Bool
 
   public init(
     workContext: String = "",
     volume: Double = ConversationAssistSettings.defaultVolume,
     playChime: Bool = true,
     consentAccepted: Bool = false,
-    voiceProfile: VoiceProfile? = nil
+    voiceProfile: VoiceProfile? = nil,
+    smallTalk: SmallTalkPolicy = .ignore,
+    replyLanguage: ReplyLanguageChoice = .asker,
+    saveHistory: Bool = false
   ) {
     self.workContext = workContext
     self.volume = Self.clampedVolume(volume)
     self.playChime = playChime
     self.consentAccepted = consentAccepted
     self.voiceProfile = voiceProfile
+    self.smallTalk = smallTalk
+    self.replyLanguage = replyLanguage
+    self.saveHistory = saveHistory
   }
 
   public static func clampedVolume(_ value: Double) -> Double {
@@ -780,12 +857,17 @@ public struct ConversationAssistSettings: Equatable, Sendable {
       profile = decoded
     }
     let chime = d.object(forKey: ConversationAssistKeys.chime) == nil ? true : d.bool(forKey: ConversationAssistKeys.chime)
+    let smallTalk = SmallTalkPolicy(rawValue: d.string(forKey: ConversationAssistKeys.smallTalk) ?? "") ?? .ignore
+    let reply = ReplyLanguageChoice(rawValue: d.string(forKey: ConversationAssistKeys.replyLanguage) ?? "") ?? .asker
     return ConversationAssistSettings(
       workContext: d.string(forKey: ConversationAssistKeys.workContext) ?? "",
       volume: volume,
       playChime: chime,
       consentAccepted: d.bool(forKey: ConversationAssistKeys.consentAccepted),
-      voiceProfile: profile
+      voiceProfile: profile,
+      smallTalk: smallTalk,
+      replyLanguage: reply,
+      saveHistory: d.bool(forKey: ConversationAssistKeys.saveHistory)
     )
   }
 
@@ -794,6 +876,9 @@ public struct ConversationAssistSettings: Equatable, Sendable {
     d.set(volume, forKey: ConversationAssistKeys.volume)
     d.set(playChime, forKey: ConversationAssistKeys.chime)
     d.set(consentAccepted, forKey: ConversationAssistKeys.consentAccepted)
+    d.set(smallTalk.rawValue, forKey: ConversationAssistKeys.smallTalk)
+    d.set(replyLanguage.rawValue, forKey: ConversationAssistKeys.replyLanguage)
+    d.set(saveHistory, forKey: ConversationAssistKeys.saveHistory)
     if let voiceProfile, let data = try? JSONEncoder().encode(voiceProfile) {
       d.set(data, forKey: ConversationAssistKeys.voiceProfile)
     } else {
@@ -813,7 +898,7 @@ public enum ConversationAssistNotice {
   public static let body = """
   Conversation Assist listens while you talk with other people and whispers a short suggested answer when someone asks you a question. It does not use a wake word, and it does not start the Jarvis assistant.
 
-  Audio is never saved. A short transcript stays in memory for about two minutes and is erased when you stop the mode.
+  Audio is never saved. A short transcript stays in memory for about two minutes and is erased when you stop the mode. Session history, if you turn it on, keeps only the question and answer text on this phone.
 
   Recording or transcribing a conversation can be illegal unless everyone agrees. In California, recording a confidential conversation generally requires every party's consent (California Penal Code section 632). Other places have their own rules. Use this mode only when the people with you know and agree, or where the law allows it.
   """

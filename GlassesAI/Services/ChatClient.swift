@@ -173,6 +173,50 @@ struct ChatClient {
     }
     return data
   }
+
+  /// Streams `chat/completions` text deltas. One attempt, no capacity retry, so the first sentence can be spoken quickly.
+  func askStream(
+    config: ProviderConfig,
+    systemPrompt: String,
+    question: String,
+    timeout: TimeInterval
+  ) -> AsyncThrowingStream<String, Error> {
+    let session = self.session
+    return AsyncThrowingStream { continuation in
+      let task = Task {
+        do {
+          guard let key = config.apiKey, !key.isEmpty else { throw ChatClientError.missingKey(config.provider) }
+          let body = try ChatPayload.requestBody(
+            model: config.model, systemPrompt: systemPrompt, history: [], question: question,
+            imageJPEG: nil, imageDetail: "low", reasoningEffort: config.reasoningEffort, stream: true)
+          var base = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+          while base.hasSuffix("/") { base.removeLast() }
+          guard let url = URL(string: base + "/chat/completions"), url.scheme?.hasPrefix("http") == true else {
+            throw ChatClientError.badURL(config.baseURL)
+          }
+          var req = URLRequest(url: url, timeoutInterval: timeout)
+          req.httpMethod = "POST"
+          req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+          req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+          req.httpBody = body
+          let (bytes, response) = try await session.bytes(for: req)
+          guard let http = response as? HTTPURLResponse else { throw ChatClientError.network("no HTTP response") }
+          guard (200..<300).contains(http.statusCode) else {
+            throw ChatClientError.http(status: http.statusCode, message: "stream failed")
+          }
+          for try await line in bytes.lines {
+            if Task.isCancelled { break }
+            if ChatStream.isDone(line) { break }
+            if let delta = ChatStream.delta(from: line) { continuation.yield(delta) }
+          }
+          continuation.finish()
+        } catch {
+          continuation.finish(throwing: error)
+        }
+      }
+      continuation.onTermination = { _ in task.cancel() }
+    }
+  }
 }
 
 struct SearchAnswer {

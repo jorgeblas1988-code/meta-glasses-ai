@@ -1,3 +1,4 @@
+import ActivityKit
 import AVFoundation
 import Speech
 import SwiftUI
@@ -36,6 +37,9 @@ final class ConversationAssistCoordinator: ObservableObject {
   @Published var showConsent = false
   @Published var log: [LogLine] = []
   @Published var enrollmentNote = "Voice profile not enrolled — pitch match is off until you enroll."
+  @Published var timings: [AssistTiming] = []
+  @Published var history: [AssistHistoryEntry] = []
+  @Published var routeBanner: String?
 
   var isRunning: Bool {
     switch phase {
@@ -72,12 +76,45 @@ final class ConversationAssistCoordinator: ObservableObject {
   private var enrollmentStarted = Date.distantPast
   private var taskEnded = false
   private var lastRestart = Date.distantPast
+  private var heldForInterruption = false
+  private var ignoreAudioUntil = Date.distantPast
+  private var liveActivityOn = false
 
   init() {
     reloadProfileNote()
+    if ConversationAssistSettings.load().saveHistory {
+      history = AssistHistory.loadStored()
+    }
     client.onDiagnostic = { [weak self] line in
       Task { @MainActor in self?.note(line) }
     }
+  }
+
+  /// Shortcuts and the lock-screen activity. Shows the consent notice instead of starting when it has not been accepted.
+  func startFromShortcut() {
+    if isRunning { return }
+    if !ConversationAssistSettings.load().consentAccepted {
+      showConsent = true
+      return
+    }
+    start()
+  }
+
+  func handleAssistURL(_ url: URL) -> Bool {
+    guard url.scheme == "glassesai", url.host == "assist" else { return false }
+    switch url.path {
+    case "/start": startFromShortcut()
+    case "/stop": if isRunning { stop(reason: "lock screen") }
+    case "/repeat": repeatLast()
+    default: break
+    }
+    return true
+  }
+
+  func clearHistory() {
+    history = []
+    UserDefaults.standard.removeObject(forKey: ConversationAssistKeys.history)
+    note("Session history cleared")
   }
 
   func toggle() {
@@ -129,8 +166,13 @@ final class ConversationAssistCoordinator: ObservableObject {
     transcript.clear()
     liveLine = ""
     enrolling = false
+    heldForInterruption = false
     phase = .off
     statusLabel = "Off"
+    if liveActivityOn {
+      AssistLiveActivity.end()
+      liveActivityOn = false
+    }
   }
 
   func repeatLast() {
@@ -176,9 +218,13 @@ final class ConversationAssistCoordinator: ObservableObject {
       beginRecognition(locale: "en-US")
       guard session == token, phase != .failed else { return }
       observeRouteChanges()
+      updateRouteBanner(snap)
       phase = .listening
       statusLabel = "Listening"
       note("Conversation Assist listening — \(snap.summary). No wake word.")
+      AssistLiveActivity.start(status: "Listening")
+      liveActivityOn = true
+      Task { await self.prewarm() }
       await monitor(token: token)
     } catch {
       guard session == token else { return }
@@ -200,10 +246,11 @@ final class ConversationAssistCoordinator: ObservableObject {
       lastTick = now
 
       if enrolling {
-        if now.timeIntervalSince(enrollmentStarted) >= 4.2 { finishEnrollment() }
+        statusLabel = EnrollmentCue.prompt(elapsed: now.timeIntervalSince(enrollmentStarted))
+        if now.timeIntervalSince(enrollmentStarted) >= EnrollmentCue.duration { finishEnrollment() }
         continue
       }
-      if phase == .thinking || phase == .speaking { continue }
+      if phase == .thinking || phase == .speaking || now < ignoreAudioUntil { continue }
 
       let rms = Double(meter.get())
       let next = gate.advanced(rms: rms, dt: dt)
@@ -233,13 +280,13 @@ final class ConversationAssistCoordinator: ObservableObject {
         taskStarted = now
         continue
       }
-      if now.timeIntervalSince(taskStarted) > ConversationAssistTiming.recognizerRestart, idle > 1.5 {
+      if RecognizerHealth.shouldRestart(taskAge: now.timeIntervalSince(taskStarted), idle: idle) {
         beginRecognition(locale: recognizerLocale)
         taskStarted = now
         continue
       }
       let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-      if idle >= ConversationAssistTiming.utteranceSilence, !trimmed.isEmpty {
+      if idle >= Endpointing.silence(for: trimmed), !trimmed.isEmpty {
         liveLine = ""
         lastText = ""
         lastChange = now
@@ -265,7 +312,10 @@ final class ConversationAssistCoordinator: ObservableObject {
       confidence: confidence,
       pitchHz: pitch,
       profile: assist.voiceProfile,
-      lastSpokenAnswer: lastAnswer)
+      lastSpokenAnswer: lastAnswer,
+      hasContext: !transcript.lines.isEmpty || !exchanges.isEmpty,
+      smallTalk: assist.smallTalk,
+      speaking: phase == .speaking)
 
     switch route {
     case .drop:
@@ -282,6 +332,12 @@ final class ConversationAssistCoordinator: ObservableObject {
       transcript.add(speaker: speaker, text: text, now: Date())
       let next = ConversationLocale.next(current: recognizerLocale, text: text)
       beginRecognition(locale: next)
+    case .briefReply(let speaker, let language, let line):
+      transcript.add(speaker: speaker, text: text, now: Date())
+      let spokenLanguage = ReplyLanguageChoice.resolved(preference: assist.replyLanguage, asker: language)
+      let lineToSay = spokenLanguage == "en" && language == "es" ? SmallTalk.briefLine(language: "en") : line
+      note("Brief reply: \(lineToSay)")
+      await deliver(question: text, answer: lineToSay, language: spokenLanguage, chime: assist.playChime, token: token, path: "brief", detectMs: 0, answerMs: 0)
     case .confirm(let speaker, let refine):
       if norm == lastHandledNorm, Date().timeIntervalSince(lastHandledAt) < 25 {
         samples.clear()
@@ -311,6 +367,7 @@ final class ConversationAssistCoordinator: ObservableObject {
     phase = .thinking
     statusLabel = "Checking"
     freezeRecognizer()
+    let detectStarted = Date()
     let assist = ConversationAssistSettings.load()
     let hint = QuestionHeuristic.evaluate(utterance).language
     let fallback = hint.isEmpty ? (LanguageGuess.detect(utterance) ?? "en") : hint
@@ -327,7 +384,8 @@ final class ConversationAssistCoordinator: ObservableObject {
         note("Not a question for you: \(utterance)")
         resumeListening(after: utterance)
       case .directed(let language):
-        try await answer(utterance, language: language, token: token)
+        let spokenLanguage = ReplyLanguageChoice.resolved(preference: assist.replyLanguage, asker: language)
+        try await answer(utterance, language: spokenLanguage, token: token, detectStarted: detectStarted)
       }
     } catch {
       guard session == token else { return }
@@ -336,7 +394,7 @@ final class ConversationAssistCoordinator: ObservableObject {
     }
   }
 
-  private func answer(_ utterance: String, language: String, token: Int) async throws {
+  private func answer(_ utterance: String, language: String, token: Int, detectStarted: Date) async throws {
     phase = .thinking
     statusLabel = "Thinking"
     let app = AppSettings.load()
@@ -356,6 +414,18 @@ final class ConversationAssistCoordinator: ObservableObject {
       question: utterance,
       transcript: transcript.render(),
       recentAnswers: AssistLists.render(exchanges.map { SpokenExchange(question: $0.question, answer: $0.answer) }))
+    let detectMs = Int(Date().timeIntervalSince(detectStarted) * 1000)
+    let answerStarted = Date()
+    if !search {
+      do {
+        try await streamAnswer(
+          utterance: utterance, language: language, system: system, user: user,
+          token: token, chime: assist.playChime, detectMs: detectMs, answerStarted: answerStarted)
+        return
+      } catch {
+        note("Stream failed (\(error.localizedDescription)) — asking once")
+      }
+    }
     let raw = try await ask(
       system: system, user: user,
       timeout: search ? ConversationAssistTiming.searchTimeout : ConversationAssistTiming.answerTimeout,
@@ -366,12 +436,63 @@ final class ConversationAssistCoordinator: ObservableObject {
       resumeListening(after: utterance)
       return
     }
-    exchanges = AssistLists.tail(exchanges + [Exchange(question: utterance, answer: spoken)], max: 5)
-    lastAnswer = spoken
-    lastLanguage = language
-    transcript.add(speaker: "suggested", text: spoken, now: Date())
-    note("Whisper: \(spoken)")
-    await play(spoken, language: language, chime: assist.playChime)
+    let answerMs = Int(Date().timeIntervalSince(answerStarted) * 1000)
+    await deliver(
+      question: utterance, answer: spoken, language: language, chime: assist.playChime,
+      token: token, path: search ? "search" : "chat", detectMs: detectMs, answerMs: answerMs)
+  }
+
+  /// Speaks each finished sentence as it arrives, up to two. The first sentence does not wait for the rest.
+  private func streamAnswer(
+    utterance: String, language: String, system: String, user: String, token: Int,
+    chime: Bool, detectMs: Int, answerStarted: Date
+  ) async throws {
+    let cfg = try makeFastConfig()
+    var stream = SentenceStream()
+    var parts: [String] = []
+    var answerMs = 0
+    var speakMs = 0
+    var started = false
+    let source = client.askStream(
+      config: cfg, systemPrompt: system, question: user, timeout: ConversationAssistTiming.answerTimeout)
+    do {
+      for try await delta in source {
+        guard session == token, !Task.isCancelled else { return }
+        let ready = stream.append(delta)
+        for sentence in ready {
+          if parts.isEmpty { answerMs = Int(Date().timeIntervalSince(answerStarted) * 1000) }
+          if !started {
+            started = true
+            await beginSpeak(chime: chime)
+          }
+          let spoke = Date()
+          await speakChunk(sentence, language: language)
+          if parts.isEmpty { speakMs = Int(Date().timeIntervalSince(spoke) * 1000) }
+          parts.append(sentence)
+        }
+      }
+    } catch {
+      guard parts.isEmpty else {
+        let spoken = parts.joined(separator: " ")
+        remember(question: utterance, answer: spoken, language: language, path: "stream", detectMs: detectMs, answerMs: answerMs, speakMs: speakMs)
+        await endSpeak(after: spoken)
+        return
+      }
+      throw error
+    }
+    if let tail = stream.finish(), parts.count < 2 {
+      guard session == token else { return }
+      if parts.isEmpty { answerMs = Int(Date().timeIntervalSince(answerStarted) * 1000) }
+      if !started { await beginSpeak(chime: chime); started = true }
+      let spoke = Date()
+      await speakChunk(tail, language: language)
+      if parts.isEmpty { speakMs = Int(Date().timeIntervalSince(spoke) * 1000) }
+      parts.append(tail)
+    }
+    let spoken = parts.joined(separator: " ")
+    guard !spoken.isEmpty else { throw ChatClientError.network("empty stream") }
+    remember(question: utterance, answer: spoken, language: language, path: "stream", detectMs: detectMs, answerMs: answerMs, speakMs: speakMs)
+    await endSpeak(after: spoken)
   }
 
   private func ask(system: String, user: String, timeout: TimeInterval, search: Bool) async throws -> String {
@@ -412,38 +533,91 @@ final class ConversationAssistCoordinator: ObservableObject {
       imageJPEG: nil, imageDetail: "low", timeout: timeout, allowCapacityRetry: false)
   }
 
-  private func play(_ text: String, language: String, chime: Bool) async {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return }
+  private func makeFastConfig() throws -> ProviderConfig {
+    let app = AppSettings.load()
+    var cfg = app.config(for: .xai)
+    let saved = cfg.model
+    cfg.model = ConversationAssistModel.model(configured: saved)
+    cfg.reasoningEffort = ConversationAssistModel.reasoning(configured: cfg.reasoningEffort)
+    if cfg.apiKey?.isEmpty != false { throw ChatClientError.missingKey(.xai) }
+    return cfg
+  }
+
+  private func deliver(
+    question: String, answer: String, language: String, chime: Bool, token: Int,
+    path: String, detectMs: Int, answerMs: Int
+  ) async {
+    guard session == token || !isRunning else { return }
+    let spoke = Date()
+    await play(answer, language: language, chime: chime)
+    let speakMs = Int(Date().timeIntervalSince(spoke) * 1000)
+    remember(question: question, answer: answer, language: language, path: path, detectMs: detectMs, answerMs: answerMs, speakMs: speakMs)
+  }
+
+  private func remember(question: String, answer: String, language: String, path: String, detectMs: Int, answerMs: Int, speakMs: Int) {
+    exchanges = AssistLists.tail(exchanges + [Exchange(question: question, answer: answer)], max: 5)
+    lastAnswer = answer
+    lastLanguage = language
+    transcript.add(speaker: "suggested", text: answer, now: Date())
+    let entry = AssistHistoryEntry(question: question, answer: answer, language: language, at: Date())
+    history = AssistHistory.appended(history, entry)
+    if ConversationAssistSettings.load().saveHistory {
+      AssistHistory.saveStored(history)
+    }
+    timings = AssistTimings.appended(timings, AssistTiming(
+      question: question, detectMs: detectMs, answerMs: answerMs, speakMs: speakMs, path: path))
+    note("Whisper (\(path) \(detectMs)/\(answerMs)/\(speakMs) ms): \(answer)")
+    AssistLiveActivity.update(status: "Listening", lastAnswer: answer)
+  }
+
+  private func beginSpeak(chime: Bool) async {
     speakGeneration += 1
-    let gen = speakGeneration
-    let wasRunning = isRunning
-    let token = session
-    if wasRunning {
+    let allow = AppSettings.load().allowPhoneMic
+    if isRunning {
       phase = .speaking
       statusLabel = "Speaking"
       freezeRecognizer()
-    } else {
-      let allow = AppSettings.load().allowPhoneMic
-      if let snap = try? AudioRoute.configure(allowPhoneFallback: allow) { routeSummary = snap.summary }
+    } else if let snap = try? AudioRoute.configure(allowPhoneFallback: allow) {
+      routeSummary = snap.summary
+      updateRouteBanner(snap)
     }
-    var app = AppSettings.load()
-    if app.config(for: .xai).apiKey?.isEmpty == false { app.voiceEngine = .grok }
-    let volume = Float(ConversationAssistSettings.load().volume)
-    _ = AudioRoute.prepareForPlayback(allowPhoneFallback: app.allowPhoneMic)
+    _ = AudioRoute.prepareForPlayback(allowPhoneFallback: allow)
     if chime {
+      let volume = Float(ConversationAssistSettings.load().volume)
       Earcon.playAssist(volume: volume)
       try? await Task.sleep(nanoseconds: 160_000_000)
     }
-    guard gen == speakGeneration else { return }
-    let key = app.config(for: .xai).apiKey
-    await speaker.speak(trimmed, settings: app, xaiAPIKey: key, languageCode: language, volume: volume)
-    guard gen == speakGeneration else { return }
-    if wasRunning, session == token, isRunning {
-      resumeListening(after: trimmed)
-    } else if !isRunning {
+  }
+
+  private func speakChunk(_ text: String, language: String) async {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    var app = AppSettings.load()
+    if app.config(for: .xai).apiKey?.isEmpty == false { app.voiceEngine = .grok }
+    let volume = Float(ConversationAssistSettings.load().volume)
+    await speaker.speak(trimmed, settings: app, xaiAPIKey: app.config(for: .xai).apiKey, languageCode: language, volume: volume)
+  }
+
+  private func endSpeak(after text: String) async {
+    ignoreAudioUntil = Date().addingTimeInterval(0.7)
+    if isRunning {
+      resumeListening(after: text)
+      AssistLiveActivity.update(status: "Listening", lastAnswer: lastAnswer)
+    } else {
       AudioRoute.deactivate()
     }
+  }
+
+  private func play(_ text: String, language: String, chime: Bool) async {
+    var stream = SentenceStream()
+    var parts = stream.append(text)
+    if let tail = stream.finish() { parts.append(tail) }
+    guard !parts.isEmpty else { return }
+    await beginSpeak(chime: chime)
+    for part in parts {
+      await speakChunk(part, language: language)
+    }
+    await endSpeak(after: parts.joined(separator: " "))
   }
 
   private func resumeListening(after text: String) {
@@ -465,7 +639,7 @@ final class ConversationAssistCoordinator: ObservableObject {
   }
 
   private func resumeFromSilence() {
-    guard phase == .paused else { return }
+    guard phase == .paused, !heldForInterruption else { return }
     phase = .listening
     statusLabel = "Listening"
     note("Speech again — listening")
@@ -482,7 +656,7 @@ final class ConversationAssistCoordinator: ObservableObject {
       settings.voiceProfile = profile
       settings.save()
       reloadProfileNote()
-      note(String(format: "Voice enrolled, pitch about %.0f Hz. The audio was discarded.", profile.meanPitchHz))
+      note(String(format: "Voice enrolled, pitch about %.0f Hz, confidence %d%%. The audio was discarded.", profile.meanPitchHz, Int((profile.confidence * 100).rounded())))
     } else {
       note("Couldn't hear a clear voice. Try again closer to the glasses mic.")
     }
@@ -495,7 +669,7 @@ final class ConversationAssistCoordinator: ObservableObject {
 
   func reloadProfileNote() {
     if let profile = ConversationAssistSettings.load().voiceProfile {
-      enrollmentNote = String(format: "Voice enrolled, about %.0f Hz. Your own speech is skipped when the pitch matches.", profile.meanPitchHz)
+      enrollmentNote = String(format: "Voice enrolled, about %.0f Hz, confidence %d%%. Your own speech is skipped when the pitch matches.", profile.meanPitchHz, Int((profile.confidence * 100).rounded()))
     } else {
       enrollmentNote = "Voice profile not enrolled — pitch match is off until you enroll. Echoes of the last whisper are still ignored."
     }
@@ -508,6 +682,10 @@ final class ConversationAssistCoordinator: ObservableObject {
     liveLine = ""
     phase = .failed
     statusLabel = message
+    if liveActivityOn {
+      AssistLiveActivity.end()
+      liveActivityOn = false
+    }
   }
 
   private func note(_ text: String) {
@@ -570,7 +748,7 @@ final class ConversationAssistCoordinator: ObservableObject {
   private var statusDetailLanguage = ""
 
   private func onResult(text: String?, confidence: Double, ended: Bool, generation gen: Int) {
-    guard acceptResults, gen == generation, isRunning else { return }
+    guard acceptResults, gen == generation, isRunning, phase != .speaking, Date() >= ignoreAudioUntil else { return }
     if let text, !text.isEmpty {
       liveLine = text
       if confidence > 0 { lastConfidence = confidence }
@@ -638,11 +816,61 @@ final class ConversationAssistCoordinator: ObservableObject {
     try engine.start()
   }
 
+  private func updateRouteBanner(_ snap: AudioRoute.Snapshot? = nil) {
+    let current = snap ?? AudioRoute.snapshot()
+    routeSummary = current.summary
+    routeBanner = RouteBanner.text(
+      glassesInputActive: current.glassesInputActive,
+      glassesConnected: current.glassesConnected,
+      allowPhoneFallback: AppSettings.load().allowPhoneMic)
+  }
+
+  private func prewarm() async {
+    let app = AppSettings.load()
+    let cfg = app.config(for: .xai)
+    guard let key = cfg.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return }
+    var base = cfg.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    while base.hasSuffix("/") { base.removeLast() }
+    if let url = URL(string: base + "/models") {
+      var req = URLRequest(url: url, timeoutInterval: 4)
+      req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+      _ = try? await URLSession.shared.data(for: req)
+    }
+    _ = await GrokTTS.synthesize(
+      text: "Ok.", voice: GrokVoice.resolved(app.grokVoiceID),
+      speed: GrokTTS.clampedSpeed(app.grokSpeechSpeed), language: "en", apiKey: key)
+  }
+
+  private func apply(_ event: AudioRecovery.Event) async {
+    switch AudioRecovery.action(for: event) {
+    case .hold:
+      heldForInterruption = true
+      freezeRecognizer()
+      samples.clear()
+      liveLine = ""
+      if isRunning {
+        phase = .paused
+        statusLabel = "Paused — call or other audio"
+      }
+      note("Paused for an audio interruption")
+      AssistLiveActivity.update(status: statusLabel, lastAnswer: lastAnswer)
+    case .resume:
+      heldForInterruption = false
+      await recoverAudio(reason: "interruption ended")
+      if phase == .paused { resumeFromSilence() }
+    case .reassert:
+      await recoverAudio(reason: "audio route")
+    }
+  }
+
   private func recoverAudio(reason: String) async {
     guard isRunning else { return }
     let allow = AppSettings.load().allowPhoneMic
-    guard let snap = try? AudioRoute.reassert(allowPhoneFallback: allow, reason: reason) else { return }
-    routeSummary = snap.summary
+    guard let snap = try? AudioRoute.reassert(allowPhoneFallback: allow, reason: reason) else {
+      updateRouteBanner()
+      return
+    }
+    updateRouteBanner(snap)
     BackgroundAudioKeeper.shared.start()
     if !engine.isRunning {
       do { try installTapAndStart() } catch {
@@ -661,9 +889,29 @@ final class ConversationAssistCoordinator: ObservableObject {
     let token = NotificationCenter.default.addObserver(
       forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
     ) { [weak self] _ in
-      Task { @MainActor in await self?.recoverAudio(reason: "route change") }
+      Task { @MainActor in await self?.apply(.routeChanged) }
     }
-    observers.append(token)
+    let interruption = NotificationCenter.default.addObserver(
+      forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+    ) { [weak self] note in
+      let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
+      let kind = AVAudioSession.InterruptionType(rawValue: raw)
+      let optionRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+      let options = AVAudioSession.InterruptionOptions(rawValue: optionRaw)
+      Task { @MainActor in
+        if kind == .began {
+          await self?.apply(.interruptionBegan)
+        } else if kind == .ended {
+          await self?.apply(.interruptionEnded(shouldResume: options.contains(.shouldResume)))
+        }
+      }
+    }
+    let reset = NotificationCenter.default.addObserver(
+      forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in await self?.apply(.mediaReset) }
+    }
+    observers.append(contentsOf: [token, interruption, reset])
   }
 
   private func tearDownAudio() {

@@ -8,6 +8,8 @@ struct ContentView: View {
   @AppStorage(Keys.provider) private var providerRaw = Defaults.provider
   @State private var showSettings = false
   @State private var showPunchLists = false
+  @State private var showAssistHistory = false
+  @State private var showAssistDebug = false
   @State private var typedQuestion = ""
   @State private var typedPunch = ""
 
@@ -283,12 +285,23 @@ struct ContentView: View {
       if !assist.routeSummary.isEmpty, assist.isRunning {
         Text(assist.routeSummary).font(.caption2).foregroundStyle(.secondary)
       }
+      if let banner = assist.routeBanner, assist.isRunning {
+        Text(banner).font(.caption).foregroundStyle(.orange)
+      }
       Text(assist.enrollmentNote).font(.caption).foregroundStyle(.secondary)
       if assist.isRunning {
-        Button("Enroll my voice") { assist.enrollVoice() }
-          .buttonStyle(.bordered)
-          .disabled(assist.phase == .thinking || assist.phase == .speaking)
+        Button(assist.enrollmentNote.hasPrefix("Voice enrolled") ? "Re-enroll my voice" : "Enroll my voice") {
+          assist.enrollVoice()
+        }
+        .buttonStyle(.bordered)
+        .disabled(assist.phase == .thinking || assist.phase == .speaking)
       }
+      HStack {
+        Button("Session history") { showAssistHistory = true }
+        Button("Timing") { showAssistDebug = true }
+      }
+      .font(.footnote)
+      .buttonStyle(.bordered)
       if assist.exchanges.isEmpty {
         Text("No questions yet.").font(.subheadline).foregroundStyle(.secondary)
       } else {
@@ -304,6 +317,8 @@ struct ContentView: View {
           .buttonStyle(.bordered)
       }
     }
+    .sheet(isPresented: $showAssistHistory) { AssistHistoryView().environmentObject(assist) }
+    .sheet(isPresented: $showAssistDebug) { AssistDebugView().environmentObject(assist) }
     .sheet(isPresented: $assist.showConsent) {
       ConversationConsentView(
         onAgree: {
@@ -405,6 +420,63 @@ private struct LiveTranscriptView: View {
   var body: some View {
     if !listener.liveTranscript.isEmpty {
       Text("“\(listener.liveTranscript)”").font(.footnote).foregroundStyle(.secondary)
+    }
+  }
+}
+
+private struct AssistHistoryView: View {
+  @EnvironmentObject var assist: ConversationAssistCoordinator
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    NavigationStack {
+      Group {
+        if assist.history.isEmpty {
+          Text("No saved questions yet. Answers stay here after you stop listening. Audio is never stored.")
+            .font(.footnote).foregroundStyle(.secondary).padding()
+        } else {
+          List(assist.history) { item in
+            VStack(alignment: .leading, spacing: 4) {
+              Text(item.question)
+              Text(item.answer).bold()
+              Text(item.at.formatted(date: .omitted, time: .shortened))
+                .font(.caption2).foregroundStyle(.secondary)
+            }
+          }
+        }
+      }
+      .navigationTitle("Session history")
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+        ToolbarItem(placement: .primaryAction) {
+          Button("Clear all", role: .destructive) { assist.clearHistory() }
+            .disabled(assist.history.isEmpty)
+        }
+      }
+    }
+  }
+}
+
+private struct AssistDebugView: View {
+  @EnvironmentObject var assist: ConversationAssistCoordinator
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    NavigationStack {
+      List(assist.timings) { item in
+        VStack(alignment: .leading, spacing: 4) {
+          Text(item.question).lineLimit(2)
+          Text("\(item.path)  detect \(item.detectMs) ms · answer \(item.answerMs) ms · speak \(item.speakMs) ms")
+            .font(.caption.monospacedDigit())
+        }
+      }
+      .overlay {
+        if assist.timings.isEmpty {
+          Text("No timed answers yet.").foregroundStyle(.secondary)
+        }
+      }
+      .navigationTitle("Timing")
+      .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
     }
   }
 }
