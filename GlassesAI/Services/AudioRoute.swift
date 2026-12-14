@@ -11,16 +11,19 @@ enum AudioRoute {
   enum RouteError: LocalizedError {
     case glassesMicUnavailable
     var errorDescription: String? {
-      "The glasses' Bluetooth microphone isn't active. Make sure the glasses are on, worn/unfolded and connected in the Meta AI app (Bluetooth), or enable \"Allow phone mic/speaker fallback\" in Settings for testing."
+      "No headset microphone is active. Connect Meta glasses, AirPods, wired earphones, or another Bluetooth headset, or turn on phone mic fallback in Settings."
     }
   }
 
   struct Snapshot {
     var inputName: String
     var outputName: String
+    var inputPortName: String
+    var outputPortName: String
     var inputType: String
     var outputType: String
     var glassesInputActive: Bool
+    var externalInputActive: Bool
     var glassesConnected: Bool
     var reroutedFromSpeaker = false
     var summary: String { "in: \(inputName) • out: \(outputName)" }
@@ -37,42 +40,42 @@ enum AudioRoute {
   }
 
   @discardableResult
-  static func configure(allowPhoneFallback: Bool) throws -> Snapshot {
+  static func configure(allowPhoneFallback: Bool, preferred: PreferredAudioDevice = .automatic) throws -> Snapshot {
     let session = AVAudioSession.sharedInstance()
     let glassesHFP = session.availableInputs?.contains(where: { $0.portType == .bluetoothHFP }) ?? false
     try session.setCategory(.playAndRecord, mode: .default, options: options(allowPhoneFallback: allowPhoneFallback, glassesHFPAvailable: glassesHFP))
     try session.setActive(true)
     try session.overrideOutputAudioPort(.none)
-    try preferGlassesHFP(session)
+    try preferInput(session, preferred: preferred)
     var snap = snapshot()
-    if AudioOutputGuard.needsReroute(outputPortType: snap.outputType, glassesConnected: snap.glassesConnected) {
-      snap = try reassert(allowPhoneFallback: allowPhoneFallback, reason: "output was the phone speaker")
+    if AudioOutputGuard.needsReroute(outputPortType: snap.outputType, glassesConnected: snap.glassesConnected || snap.externalInputActive) {
+      snap = try reassert(allowPhoneFallback: allowPhoneFallback, preferred: preferred, reason: "output was the phone speaker")
       snap.reroutedFromSpeaker = true
     }
-    if !snap.glassesInputActive && !allowPhoneFallback { throw RouteError.glassesMicUnavailable }
+    if !snap.externalInputActive && !allowPhoneFallback { throw RouteError.glassesMicUnavailable }
     return snap
   }
 
   /// Call just before a chime or TTS so a camera-stream / category change can't leave us on the phone speaker.
   @discardableResult
   static func prepareForPlayback(allowPhoneFallback: Bool) -> Snapshot {
-    (try? reassert(allowPhoneFallback: allowPhoneFallback, reason: "prepare for playback")) ?? snapshot()
+    (try? reassert(allowPhoneFallback: allowPhoneFallback, preferred: MeetingPreferences.load().preferredDevice, reason: "prepare for playback")) ?? snapshot()
   }
 
-  /// Re-apply the HFP input and clear any speaker override. Safe to call after the glasses camera stream stops.
+  /// Re-apply the headset input and clear any speaker override. Safe to call after the glasses camera stream stops.
   @discardableResult
-  static func reassert(allowPhoneFallback: Bool, reason: String) throws -> Snapshot {
+  static func reassert(allowPhoneFallback: Bool, preferred: PreferredAudioDevice = .automatic, reason: String) throws -> Snapshot {
     let session = AVAudioSession.sharedInstance()
     let glassesHFP = session.availableInputs?.contains(where: { $0.portType == .bluetoothHFP }) ?? false
     try session.setCategory(.playAndRecord, mode: .default, options: options(allowPhoneFallback: allowPhoneFallback, glassesHFPAvailable: glassesHFP))
     try session.setActive(true)
     try session.overrideOutputAudioPort(.none)
-    try preferGlassesHFP(session)
+    try preferInput(session, preferred: preferred)
     var snap = snapshot()
-    if AudioOutputGuard.needsReroute(outputPortType: snap.outputType, glassesConnected: snap.glassesConnected) {
+    if AudioOutputGuard.needsReroute(outputPortType: snap.outputType, glassesConnected: snap.glassesConnected || snap.externalInputActive) {
       try session.setActive(true)
       try session.overrideOutputAudioPort(.none)
-      try preferGlassesHFP(session)
+      try preferInput(session, preferred: preferred)
       snap = snapshot()
       snap.reroutedFromSpeaker = true
     }
@@ -80,9 +83,23 @@ enum AudioRoute {
     return snap
   }
 
-  private static func preferGlassesHFP(_ session: AVAudioSession) throws {
-    if let hfp = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) {
+  private static func preferInput(_ session: AVAudioSession, preferred: PreferredAudioDevice) throws {
+    let inputs = session.availableInputs ?? []
+    if preferred != .automatic,
+       let match = inputs.first(where: { AudioDeviceClassifier.matches($0.portName, $0.portType.rawValue, preferred: preferred) }) {
+      try session.setPreferredInput(match)
+      return
+    }
+    if let current = session.currentRoute.inputs.first {
+      let kind = AudioDeviceClassifier.classify(portName: current.portName, portType: current.portType.rawValue).kind
+      if kind == .airPods || kind == .metaGlasses || kind == .bluetoothHeadset || kind == .wiredHeadphones {
+        return
+      }
+    }
+    if let hfp = inputs.first(where: { $0.portType == .bluetoothHFP }) {
       try session.setPreferredInput(hfp)
+    } else if let wired = inputs.first(where: { $0.portType == .headphones || $0.portType == .headsetMic }) {
+      try session.setPreferredInput(wired)
     }
   }
 
@@ -96,12 +113,18 @@ enum AudioRoute {
       AudioOutputGuard.isGlassesPort(portName: $0.portName, portType: $0.portType.rawValue)
     }
     let glassesAvailable = session.availableInputs?.contains(where: { $0.portType == .bluetoothHFP }) ?? false
+    let inputLabel = AudioDeviceClassifier.classify(portName: input?.portName ?? "", portType: input?.portType.rawValue ?? "")
+    let external = inputLabel.kind == .airPods || inputLabel.kind == .metaGlasses
+      || inputLabel.kind == .bluetoothHeadset || inputLabel.kind == .wiredHeadphones || glassesIn
     return Snapshot(
       inputName: input.map { "\($0.portName) (\($0.portType.rawValue))" } ?? "none",
       outputName: output.map { "\($0.portName) (\($0.portType.rawValue))" } ?? "none",
+      inputPortName: input?.portName ?? "",
+      outputPortName: output?.portName ?? "",
       inputType: input?.portType.rawValue ?? "",
       outputType: output?.portType.rawValue ?? "",
       glassesInputActive: glassesIn,
+      externalInputActive: external,
       glassesConnected: glassesIn || glassesOut || glassesAvailable
     )
   }

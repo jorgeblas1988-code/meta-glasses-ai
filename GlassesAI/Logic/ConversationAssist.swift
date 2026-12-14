@@ -898,7 +898,7 @@ public enum ConversationAssistNotice {
   public static let body = """
   Conversation Assist listens while you talk with other people and whispers a short suggested answer when someone asks you a question. It does not use a wake word, and it does not start the Jarvis assistant.
 
-  Audio is never saved. A short transcript stays in memory for about two minutes and is erased when you stop the mode. Session history, if you turn it on, keeps only the question and answer text on this phone.
+  Audio is never saved. A short transcript stays in memory for about two minutes and is erased when you stop the mode. Session history and meeting transcripts, if you turn them on, keep only text on this phone.
 
   Recording or transcribing a conversation can be illegal unless everyone agrees. In California, recording a confidential conversation generally requires every party's consent (California Penal Code section 632). Other places have their own rules. Use this mode only when the people with you know and agree, or where the law allows it.
   """

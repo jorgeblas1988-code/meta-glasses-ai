@@ -18,6 +18,18 @@ struct AssistShortcuts: AppShortcutsProvider {
       systemImageName: "stop.circle"
     )
     AppShortcut(
+      intent: StartMeetingIntent(),
+      phrases: ["Start a meeting with \(.applicationName)"],
+      shortTitle: "Start meeting",
+      systemImageName: "person.2"
+    )
+    AppShortcut(
+      intent: EndMeetingIntent(),
+      phrases: ["End the meeting with \(.applicationName)"],
+      shortTitle: "End meeting",
+      systemImageName: "stop.circle"
+    )
+    AppShortcut(
       intent: RepeatConversationAssistIntent(),
       phrases: ["Repeat the last answer with \(.applicationName)"],
       shortTitle: "Repeat last answer",

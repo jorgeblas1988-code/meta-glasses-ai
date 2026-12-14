@@ -35,6 +35,9 @@ struct SettingsView: View {
   @AppStorage(ConversationAssistKeys.smallTalk) private var assistSmallTalk = SmallTalkPolicy.ignore.rawValue
   @AppStorage(ConversationAssistKeys.replyLanguage) private var assistReplyLanguage = ReplyLanguageChoice.asker.rawValue
   @AppStorage(ConversationAssistKeys.saveHistory) private var assistSaveHistory = false
+  @AppStorage(MeetingPreferences.Keys.preferred) private var preferredDevice = PreferredAudioDevice.automatic.rawValue
+  @AppStorage(MeetingPreferences.Keys.save) private var saveMeetings = false
+  @AppStorage(MeetingPreferences.Keys.idleMinutes) private var meetingIdleMinutes = Double(MeetingPreferences.defaultIdleMinutes)
   @State private var hasVoiceProfile = false
   @State private var showJBQRScanner = false
   @State private var pendingJBQRCode: String?
@@ -255,6 +258,24 @@ struct SettingsView: View {
               hasVoiceProfile = false
             }
           }
+        }
+
+        Section("Audio device") {
+          Picker("Preferred microphone", selection: $preferredDevice) {
+            ForEach(PreferredAudioDevice.allCases, id: \.rawValue) { Text($0.displayName).tag($0.rawValue) }
+          }
+          Text("Works with Meta glasses, AirPods, wired EarPods, any Bluetooth headset, or the iPhone microphone. The status line names whatever is actually connected. Headset play/pause repeats the last Conversation Assist answer. A2DP is still not requested, because it drops the microphone.")
+            .font(.footnote).foregroundStyle(.secondary)
+        }
+
+        Section("Meeting transcript") {
+          Toggle("Save meetings on this phone", isOn: $saveMeetings)
+          VStack(alignment: .leading) {
+            Text("Ask to end after \(Int(meetingIdleMinutes)) minutes of silence")
+            Slider(value: $meetingIdleMinutes, in: 5...120, step: 5)
+          }
+          Text("One meeting stays open when you leave Zoom and walk into the room. iOS cannot record Zoom’s audio while Zoom holds the microphone, so that part is imported afterward from a .vtt or .txt. Audio is never saved. Zoom cloud download is off and stores no login.")
+            .font(.footnote).foregroundStyle(.secondary)
         }
 
         Section("Punch list") {

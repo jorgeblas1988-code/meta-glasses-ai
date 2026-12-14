@@ -173,6 +173,7 @@ final class ConversationAssistCoordinator: ObservableObject {
       AssistLiveActivity.end()
       liveActivityOn = false
     }
+    MeetingRuntime.meeting?.resumeOwnMicIfNeeded()
   }
 
   func repeatLast() {
@@ -211,7 +212,7 @@ final class ConversationAssistCoordinator: ObservableObject {
       try await Self.requestPermissions()
       guard session == token else { return }
       let settings = AppSettings.load()
-      let snap = try AudioRoute.configure(allowPhoneFallback: settings.allowPhoneMic)
+      let snap = try AudioRoute.configure(allowPhoneFallback: settings.allowPhoneMic, preferred: MeetingPreferences.load().preferredDevice)
       routeSummary = snap.summary
       BackgroundAudioKeeper.shared.start()
       try installTapAndStart()
@@ -222,6 +223,7 @@ final class ConversationAssistCoordinator: ObservableObject {
       phase = .listening
       statusLabel = "Listening"
       note("Conversation Assist listening — \(snap.summary). No wake word.")
+    MeetingRuntime.meeting?.yieldMic()
       AssistLiveActivity.start(status: "Listening")
       liveActivityOn = true
       Task { await self.prewarm() }
@@ -305,6 +307,7 @@ final class ConversationAssistCoordinator: ObservableObject {
     samples.clear()
     freezeRecognizer()
     let pitch = PitchEstimate.fundamentalHz(samples: snap.samples, sampleRate: snap.rate)
+    MeetingRuntime.note(text: text, pitchHz: pitch)
     let assist = ConversationAssistSettings.load()
     let route = ConversationAssistRouter.route(
       text: text,
@@ -313,7 +316,7 @@ final class ConversationAssistCoordinator: ObservableObject {
       pitchHz: pitch,
       profile: assist.voiceProfile,
       lastSpokenAnswer: lastAnswer,
-      hasContext: !transcript.lines.isEmpty || !exchanges.isEmpty,
+      hasContext: !transcript.lines.isEmpty || !exchanges.isEmpty || !MeetingRuntime.recentContext().isEmpty,
       smallTalk: assist.smallTalk,
       speaking: phase == .speaking)
 
@@ -410,10 +413,10 @@ final class ConversationAssistCoordinator: ObservableObject {
     }
     let system = ConversationAssistPrompt.answerSystem(
       workContext: assist.workContext, language: language, allowSearch: search)
-    let user = ConversationAssistPrompt.answerUser(
+    let user = meetingContext(ConversationAssistPrompt.answerUser(
       question: utterance,
       transcript: transcript.render(),
-      recentAnswers: AssistLists.render(exchanges.map { SpokenExchange(question: $0.question, answer: $0.answer) }))
+      recentAnswers: AssistLists.render(exchanges.map { SpokenExchange(question: $0.question, answer: $0.answer) })))
     let detectMs = Int(Date().timeIntervalSince(detectStarted) * 1000)
     let answerStarted = Date()
     if !search {
@@ -531,6 +534,12 @@ final class ConversationAssistCoordinator: ObservableObject {
     return try await client.ask(
       config: cfg, systemPrompt: system, history: [], question: user,
       imageJPEG: nil, imageDetail: "low", timeout: timeout, allowCapacityRetry: false)
+  }
+
+  private func meetingContext(_ prompt: String) -> String {
+    let meeting = MeetingRuntime.recentContext()
+    guard !meeting.isEmpty else { return prompt }
+    return prompt + "\n\nMeeting so far:\n" + meeting
   }
 
   private func makeFastConfig() throws -> ProviderConfig {
@@ -686,6 +695,7 @@ final class ConversationAssistCoordinator: ObservableObject {
       AssistLiveActivity.end()
       liveActivityOn = false
     }
+    MeetingRuntime.meeting?.resumeOwnMicIfNeeded()
   }
 
   private func note(_ text: String) {
@@ -819,9 +829,10 @@ final class ConversationAssistCoordinator: ObservableObject {
   private func updateRouteBanner(_ snap: AudioRoute.Snapshot? = nil) {
     let current = snap ?? AudioRoute.snapshot()
     routeSummary = current.summary
-    routeBanner = RouteBanner.text(
-      glassesInputActive: current.glassesInputActive,
-      glassesConnected: current.glassesConnected,
+    let label = AudioDeviceClassifier.classify(portName: current.inputPortName, portType: current.inputType)
+    routeBanner = AudioDeviceClassifier.banner(
+      active: current.inputPortName.isEmpty ? nil : label,
+      preferred: MeetingPreferences.load().preferredDevice,
       allowPhoneFallback: AppSettings.load().allowPhoneMic)
   }
 

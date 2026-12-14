@@ -1,7 +1,7 @@
 import AppIntents
 
 enum AssistCommand {
-  case start, stop, repeatLast
+  case start, stop, repeatLast, startMeeting, endMeeting
 }
 
 @MainActor
@@ -31,6 +31,28 @@ struct StopConversationAssistIntent: AppIntent {
 
   func perform() async throws -> some IntentResult {
     await MainActor.run { AssistCommandBus.send(.stop) }
+    return .result()
+  }
+}
+
+struct StartMeetingIntent: AppIntent {
+  static var title: LocalizedStringResource = "Start meeting"
+  static var description = IntentDescription("Start a meeting transcript. It stays one meeting if you leave Zoom and continue in person.")
+  static var openAppWhenRun = true
+
+  func perform() async throws -> some IntentResult {
+    await MainActor.run { AssistCommandBus.send(.startMeeting) }
+    return .result()
+  }
+}
+
+struct EndMeetingIntent: AppIntent {
+  static var title: LocalizedStringResource = "End meeting"
+  static var description = IntentDescription("End the current meeting transcript.")
+  static var openAppWhenRun = true
+
+  func perform() async throws -> some IntentResult {
+    await MainActor.run { AssistCommandBus.send(.endMeeting) }
     return .result()
   }
 }

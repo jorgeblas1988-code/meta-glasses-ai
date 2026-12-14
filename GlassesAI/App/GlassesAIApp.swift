@@ -6,6 +6,7 @@ struct GlassesAIApp: App {
   @StateObject private var glasses: GlassesManager
   @StateObject private var assistant: AssistantCoordinator
   @StateObject private var assist: ConversationAssistCoordinator
+  @StateObject private var meeting: MeetingCoordinator
 
   init() {
     Defaults.registerAll()
@@ -16,11 +17,16 @@ struct GlassesAIApp: App {
     }
     let g = GlassesManager()
     let assist = ConversationAssistCoordinator()
+    let meeting = MeetingCoordinator()
     let assistant = AssistantCoordinator(glasses: g)
     _glasses = StateObject(wrappedValue: g)
     _assistant = StateObject(wrappedValue: assistant)
     _assist = StateObject(wrappedValue: assist)
-    AssistCommandBus.handle = { [weak assist, weak assistant] command in
+    _meeting = StateObject(wrappedValue: meeting)
+    MeetingRuntime.meeting = meeting
+    MeetingRuntime.assistIsRunning = { [weak assist] in assist?.isRunning == true }
+    HeadsetRemote.install { [weak assist] in assist?.repeatLast() }
+    AssistCommandBus.handle = { [weak assist, weak assistant, weak meeting] command in
       guard let assist else { return }
       switch command {
       case .start:
@@ -32,6 +38,10 @@ struct GlassesAIApp: App {
         if assist.isRunning { assist.stop(reason: "shortcut") }
       case .repeatLast:
         assist.repeatLast()
+      case .startMeeting:
+        meeting?.start(title: "Meeting")
+      case .endMeeting:
+        meeting?.end()
       }
     }
   }
@@ -44,6 +54,7 @@ struct GlassesAIApp: App {
         .environmentObject(glasses)
         .environmentObject(assistant)
         .environmentObject(assist)
+        .environmentObject(meeting)
         .onOpenURL { url in
           if assist.handleAssistURL(url) { return }
           glasses.handle(url: url)   // Meta AI -> app callback (registration / permissions)

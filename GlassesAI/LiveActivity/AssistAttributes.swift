@@ -6,6 +6,7 @@ struct AssistAttributes: ActivityAttributes {
   struct ContentState: Codable, Hashable {
     var status: String
     var lastAnswer: String
+    var source: String = ""
   }
 
   var startedAt: Date

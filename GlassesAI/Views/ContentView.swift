@@ -16,6 +16,13 @@ struct ContentView: View {
   private var provider: AIProvider { AIProvider(rawValue: providerRaw) ?? .xai }
 
   var body: some View {
+    TabView {
+      home.tabItem { Label("Home", systemImage: "waveform") }
+      MeetingView().tabItem { Label("Meeting", systemImage: "person.2") }
+    }
+  }
+
+  private var home: some View {
     NavigationStack {
       ScrollView {
         VStack(spacing: 16) {

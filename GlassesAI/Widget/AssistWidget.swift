@@ -6,8 +6,8 @@ struct AssistLiveWidget: Widget {
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: AssistAttributes.self) { context in
       VStack(alignment: .leading, spacing: 6) {
-        Text("Conversation Assist").font(.headline)
-        Text(context.state.status).font(.subheadline)
+        Text(context.state.source.isEmpty ? "Conversation Assist" : "Recording meeting").font(.headline)
+        Text(context.state.source.isEmpty ? context.state.status : context.state.source).font(.subheadline)
         if !context.state.lastAnswer.isEmpty {
           Text(context.state.lastAnswer).font(.body).lineLimit(3)
         }
