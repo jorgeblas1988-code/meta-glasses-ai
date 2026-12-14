@@ -113,7 +113,7 @@ final class MeetingCoordinator: ObservableObject {
   func keepGoing() {
     engine.idlePromptDue = false
     showIdlePrompt = false
-    engine.noteActivity()
+    engine.restoreActivity(Date())
   }
 
   func noteUtterance(text: String, pitchHz: Double?) {
