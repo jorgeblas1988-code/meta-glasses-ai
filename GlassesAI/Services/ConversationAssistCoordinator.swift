@@ -897,9 +897,7 @@ final class ConversationAssistCoordinator: ObservableObject {
         samples.append(floats)
       },
       onSpeech: { buffer in box.append(buffer) },
-      log: { line in
-        Task { @MainActor in ConversationAssistLog.shared.add(line) }
-      }
+      log: { self.appendAudioLog($0) }
     )
   }
 
@@ -1029,7 +1027,7 @@ final class ConversationAssistCoordinator: ObservableObject {
     return WaveFile.pcm16(samples: pcm, sampleRate: sampleRate)
   }
 
-  private static func rms(_ samples: [Float]) -> Float {
+  nonisolated private static func rms(_ samples: [Float]) -> Float {
     guard !samples.isEmpty else { return 0 }
     var sum: Float = 0
     for value in samples { sum += value * value }
