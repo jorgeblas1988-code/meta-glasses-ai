@@ -11,9 +11,9 @@ on:
   pull_request:
 jobs:
   build:
-    # macos-26 hosted runners were not being assigned. macos-latest is the same
-    # Xcode 26 requirement; the next step fails fast if that Xcode is missing.
-    runs-on: macos-latest
+    # Hosted macOS arm64 capacity is tight. This image is the one that carries Xcode 26.4.
+    # macos-latest hit the same "runner not acquired" failure and macos-15 cannot run Xcode 26.
+    runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
