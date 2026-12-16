@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
   @Environment(\.dismiss) private var dismiss
   @EnvironmentObject var assistant: AssistantCoordinator
+  @EnvironmentObject var assist: ConversationAssistCoordinator
 
   @AppStorage(Keys.provider) private var providerRaw = Defaults.provider
   @AppStorage(Keys.wakePhrase) private var wakePhrase = Defaults.wakePhrase
@@ -29,6 +30,16 @@ struct SettingsView: View {
   @AppStorage(Keys.grokSpeechSpeed) private var grokSpeechSpeed = Defaults.grokSpeechSpeed
   @AppStorage(Keys.rememberTurns) private var rememberTurns = Defaults.rememberTurns
   @AppStorage(Keys.punchListAutoStopMinutes) private var punchListAutoStopMinutes = Defaults.punchListAutoStopMinutes
+  @AppStorage(ConversationAssistKeys.workContext) private var assistWorkContext = ""
+  @AppStorage(ConversationAssistKeys.volume) private var assistVolume = ConversationAssistSettings.defaultVolume
+  @AppStorage(ConversationAssistKeys.chime) private var assistChime = true
+  @AppStorage(ConversationAssistKeys.smallTalk) private var assistSmallTalk = SmallTalkPolicy.ignore.rawValue
+  @AppStorage(ConversationAssistKeys.replyLanguage) private var assistReplyLanguage = ReplyLanguageChoice.asker.rawValue
+  @AppStorage(ConversationAssistKeys.saveHistory) private var assistSaveHistory = false
+  @AppStorage(MeetingPreferences.Keys.preferred) private var preferredDevice = PreferredAudioDevice.automatic.rawValue
+  @AppStorage(MeetingPreferences.Keys.save) private var saveMeetings = false
+  @AppStorage(MeetingPreferences.Keys.idleMinutes) private var meetingIdleMinutes = Double(MeetingPreferences.defaultIdleMinutes)
+  @State private var hasVoiceProfile = false
   @State private var showJBQRScanner = false
   @State private var pendingJBQRCode: String?
   @State private var jbScannerError: String?
@@ -217,6 +228,61 @@ struct SettingsView: View {
           Stepper("Remember last \(rememberTurns) exchanges", value: $rememberTurns, in: 0...10)
         }
 
+        Section("Conversation Assist") {
+          Text("My work context")
+          TextEditor(text: $assistWorkContext).frame(minHeight: 80)
+          Text("Optional. Used when someone asks you about your work — for example irrigation and water management, controllers, and site walks. It is sent with the question, not stored as audio.")
+            .font(.footnote).foregroundStyle(.secondary)
+          VStack(alignment: .leading) {
+            Text("Whisper volume \(Int((assistVolume * 100).rounded()))%")
+            Slider(value: $assistVolume, in: ConversationAssistSettings.minVolume...ConversationAssistSettings.maxVolume, step: 0.05)
+          }
+          Toggle("Soft chime before the answer", isOn: $assistChime)
+          Picker("Small talk", selection: $assistSmallTalk) {
+            Text("Ignore").tag(SmallTalkPolicy.ignore.rawValue)
+            Text("Brief reply").tag(SmallTalkPolicy.brief.rawValue)
+          }
+          Text("“How are you?” and “¿qué tal?” can be ignored or get a one-line reply. Real questions are unchanged.")
+            .font(.footnote).foregroundStyle(.secondary)
+          Picker("Answer language", selection: $assistReplyLanguage) {
+            Text("Asker’s language").tag(ReplyLanguageChoice.asker.rawValue)
+            Text("Always English").tag(ReplyLanguageChoice.english.rawValue)
+          }
+          Toggle("Keep session history on this phone", isOn: $assistSaveHistory)
+          Text("History is the question and answer text only. Audio is never saved. Turn this off and use Clear all on the history screen to drop it.")
+            .font(.footnote).foregroundStyle(.secondary)
+          Text("Conversation Assist is separate from the wake word. It whispers through the glasses with the Grok voice selected above, at this volume. Your voice profile, if you enroll one on the main screen, is a pitch number only — the recording is discarded.")
+            .font(.footnote).foregroundStyle(.secondary)
+          if hasVoiceProfile {
+            Button("Forget my voice profile", role: .destructive) {
+              ConversationAssistSettings.clearVoiceProfile()
+              hasVoiceProfile = false
+            }
+          }
+        }
+
+        Section("Audio device") {
+          Picker("Preferred microphone", selection: $preferredDevice) {
+            ForEach(PreferredAudioDevice.allCases, id: \.rawValue) { Text($0.displayName).tag($0.rawValue) }
+          }
+          Text("Works with Meta glasses, AirPods, wired EarPods, any Bluetooth headset, or the iPhone microphone. The status line names whatever is actually connected. Headset play/pause repeats the last Conversation Assist answer. A2DP is still not requested, because it drops the microphone.")
+          Button("Reset audio settings") {
+            preferredDevice = PreferredAudioDevice.automatic.rawValue
+            assist.resetAudioSettings()
+          }
+            .font(.footnote).foregroundStyle(.secondary)
+        }
+
+        Section("Meeting transcript") {
+          Toggle("Save meetings on this phone", isOn: $saveMeetings)
+          VStack(alignment: .leading) {
+            Text("Ask to end after \(Int(meetingIdleMinutes)) minutes of silence")
+            Slider(value: $meetingIdleMinutes, in: 5...120, step: 5)
+          }
+          Text("One meeting stays open when you leave Zoom and walk into the room. iOS cannot record Zoom’s audio while Zoom holds the microphone, so that part is imported afterward from a .vtt or .txt. Audio is never saved. Zoom cloud download is off and stores no login.")
+            .font(.footnote).foregroundStyle(.secondary)
+        }
+
         Section("Punch list") {
           VStack(alignment: .leading) {
             Text("Auto-stop after \(punchListAutoStopMinutes) minutes")
@@ -250,6 +316,7 @@ struct SettingsView: View {
       .onAppear {
         Defaults.seedWakePhrasePresetIfNeeded()
         refreshLearned()
+        hasVoiceProfile = ConversationAssistSettings.load().voiceProfile != nil
       }
       .sheet(isPresented: $showWakeTrainer) {
         WakeTrainingView(

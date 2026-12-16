@@ -66,8 +66,10 @@ Start with `GlassesAIFree`. If the camera never delivers frames on your glasses,
 project.yml                  XcodeGen spec (2 targets, DAT 1.1.0 via Swift Package Manager)
 Config/                      Info.plist per flavor, entitlements (Wi-Fi flavor), Base.xcconfig
 GlassesAI/Logic/             pure-Foundation: WakeWordMatcher, ChatPayload, TextCleaner, ConversationHistory,
+                             Conversation Assist (question detection, transcript window, settings),
                              PunchList models/parser/store, zip export
 GlassesAI/Services/          GlassesManager (DAT), WakeWordListener (Speech, including continuous utterance mode),
+                             ConversationAssistCoordinator (separate from the wake word),
                              Speaker (TTS), AudioRoute, ChatClient, KeychainStore, AssistantCoordinator
 GlassesAI/Views/             ContentView, SettingsView, PunchListsView, share sheet
 Tests/GlassesAILogicTests/   30 unit tests (pass on Linux/Swift 6.1 — run with `swift test`)
@@ -118,7 +120,20 @@ Mac's network) — that's why we build an unsigned IPA and install it from Windo
    A beep confirms the wake word; ask your question; stop talking; the answer plays in the glasses.
 6. No glasses handy? Settings → "Allow phone mic/speaker fallback" and use the **Test** box to type a question.
 
-## 7. Punch List mode
+## 7. Conversation Assist (v1.2.0)
+
+A separate mode for when someone else is talking to Jorge. It does **not** use a wake word and it does **not** start Jarvis.
+
+1. The first time, read the consent notice. Recording or transcribing a conversation can require everyone's agreement (California Penal Code § 632 is the example on that screen).
+2. Optional: Settings → **My work context** (irrigation / water management, or whatever you want the whisper to know) and the **whisper volume**. The Grok voice picked under Voice is the one you hear.
+3. Tap **Start Conversation Assist**, then lock the phone if you want. Listening stays up through the `audio` background mode and the glasses Bluetooth microphone (HFP, so the mic and the glasses speaker stay on the same route).
+4. The phone transcribes English and Spanish with one recognizer at a time, switching language after each utterance. A local check looks for a question (what / cómo / ¿ / …). Grok then decides whether it was really asked of you. Your own voice is skipped when it matches an enrolled pitch profile, or when you are repeating the last whisper. Enroll from the card (“Enroll my voice”); only pitch numbers are kept.
+5. A one- or two-sentence suggestion is spoken quietly in the glasses, in the language of the question. Current-fact questions can use the same web search as the assistant. **Repeat last answer** is the button or a double-tap on the card.
+6. Audio is never saved. The rolling transcript (about two minutes) is erased when you stop the mode. Long silence pauses the recognizer until someone speaks again.
+7. **v1.4.0 — Meeting Transcript**: Start meeting / End meeting. One session continues when you leave a Zoom call and walk into the room. iOS cannot record Zoom’s audio while Zoom holds the mic, so that segment is “Zoom (paused capture)” until you import a .vtt or .txt. Zoom cloud download is off and has no login in the app. The Meeting tab shows the live text, the real device name (glasses, AirPods, EarPods, Bluetooth headset, or iPhone mic), bookmarks, search, and a shareable markdown summary. Conversation Assist can stay on and use the meeting text as context.
+8. **v1.3.0**: the first sentence is spoken as soon as it streams back. A question ends on a shorter pause. “How are you?” / “¿qué tal?” can be ignored or get a one-line reply (Settings). Follow-ups such as “and the other one” use the recent conversation. Settings can force English. Enroll again from the card (about 8 seconds); the note shows a confidence percent. Calls and Bluetooth route changes pause and recover, and a banner shows when the glasses are not the mic. Shortcuts: “Start conversation assist”. The lock screen shows status, Stop, and Repeat. Session history is text only (off unless you turn it on) with Clear all. Timing is on the card under Timing.
+
+## 8. Punch List mode
 
 Built for irrigation field walk-throughs (controller + station notes) so you don't have to say the wake word at every problem.
 
@@ -132,7 +147,7 @@ Built for irrigation field walk-throughs (controller + station notes) so you don
 
 Apple's speech recognizer dies after about a minute; the app restarts it automatically between utterances and near the time limit so a long walk isn't cut off.
 
-## 8. How it works
+## 9. How it works
 - **Wake word**: `AVAudioEngine` taps the glasses' Bluetooth HFP microphone (same method as Meta's CameraAccess sample) →
   `SFSpeechRecognizer` (on-device, restarted every ~50 s) → `WakeWordMatcher` (fuzzy; tolerant of mis-hearings, letter
   initialisms like “Hey JB” / “hey jay bee” / “hey JV”). With the setting on (default), both Q&A and punch-list listening
@@ -158,6 +173,7 @@ Apple's speech recognizer dies after about a minute; the app restarts it automat
   Settings → “Always include a photo” is on: start stream → first frame (≤ 4 s) → stop stream → AI → listen again.
   Stream errors (“Critical error, the stream should end”) are logged (🔎) and never shown as a modal alert.
   A rejected API key shows “xAI key rejected - paste a new key in Settings” and is spoken once.
+- **v1.2.0** — **Conversation Assist**: a separate always-on mode (no wake word, no Jarvis). It transcribes English and Spanish, asks Grok whether someone else asked Jorge a question, and whispers a one- or two-sentence answer through the glasses. See [Conversation Assist](#7-conversation-assist-v120).
 - **v1.1.10**
   - **Scoring**: a bare “Hey” no longer wins over “Hey Elsie”. The scorer always
     uses the opener plus the following 1–2 words, and the name part dominates;
@@ -260,7 +276,7 @@ Apple's speech recognizer dies after about a minute; the app restarts it automat
   context lives on the saved list. Items and JPEGs are written under the app's Documents folder. Export is a zip
   built in-app (no third-party library).
 
-## 9. What is and isn't verified
+## 10. What is and isn't verified
 Verified (against Meta's official sources):
 - Package URL/version 1.1.0, product names (`MWDATCore`, `MWDATCamera`), and every DAT call used here were checked against the
   1.1.0 `.swiftinterface` files and Meta's `CameraAccess` sample + `AGENTS.md` (Wearables.configure, startRegistration,
@@ -287,7 +303,7 @@ Verified (against Meta's official sources):
    recognizer restart mid-walk, auto-stop at 60 minutes, and zip share-sheet handoff are untested on a device.
 8. There is no login or upload to https://app.nisshoca.com — export is manual on purpose.
 
-## 10. Troubleshooting
+## 11. Troubleshooting
 - "Device not connected" / stream stuck on *waiting for device*: Wi-Fi flavor on a free Apple ID (entitlements unsigned) → use `GlassesAIFree`;
   or glasses folded/not worn; or Developer Mode off; or firmware < V130 (Meta AI → update).
 - `datAppOnTheGlassesUpdateRequired`: tap "Update DAT app on glasses" (Meta AI → App connections).

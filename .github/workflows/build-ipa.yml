@@ -8,18 +8,37 @@ on:
       scheme:
         description: "GlassesAIFree (Bluetooth Classic, free Apple ID) or GlassesAI (Wi-Fi, paid team)"
         default: GlassesAIFree
+  pull_request:
 jobs:
   build:
+    # Hosted macOS arm64 capacity is tight. This image is the one that carries Xcode 26.4.
+    # macos-latest hit the same "runner not acquired" failure and macos-15 cannot run Xcode 26.
     runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode 26.4
-        run: sudo xcode-select -s /Applications/Xcode_26.4.app && xcodebuild -version
+        run: |
+          xcode_app=""
+          for candidate in /Applications/Xcode_26.4*.app /Applications/Xcode_26*.app; do
+            if [ -d "$candidate" ]; then xcode_app="$candidate"; break; fi
+          done
+          if [ -z "$xcode_app" ]; then
+            echo "!! This image has no Xcode 26. Installed:"
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+            exit 1
+          fi
+          sudo xcode-select -s "$xcode_app"
+          xcodebuild -version
+          major=$(xcodebuild -version | awk '/Xcode/{print $2}' | cut -d. -f1)
+          if [ "${major:-0}" -lt 26 ]; then
+            echo "!! Need Xcode 26 or newer. Found: $(xcodebuild -version | head -1)"
+            exit 1
+          fi
       - name: Build unsigned IPA
-        run: ./scripts/build-ipa.sh "${{ github.event.inputs.scheme }}"
+        run: ./scripts/build-ipa.sh "${{ github.event.inputs.scheme || 'GlassesAIFree' }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.event.inputs.scheme }}-unsigned-ipa
+          name: ${{ github.event.inputs.scheme || 'GlassesAIFree' }}-unsigned-ipa
           path: "*.ipa"
           retention-days: 14

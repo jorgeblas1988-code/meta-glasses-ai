@@ -21,22 +21,24 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
   var isSpeaking: Bool { synth.isSpeaking || (player?.isPlaying ?? false) }
 
   /// `languageCode` is the detected language of `text` ("en", "es"); nil means use the Language setting.
-  func speak(_ text: String, settings: AppSettings, xaiAPIKey: String?, languageCode: String? = nil) async {
+  /// `volume` is 0...1 and defaults to full so the wake-word assistant is unchanged. Conversation Assist passes a lower value.
+  func speak(_ text: String, settings: AppSettings, xaiAPIKey: String?, languageCode: String? = nil, volume: Float = 1) async {
     stop()
     cancelled = false
     let cleaned = TextCleaner.forSpeech(text)
     guard !cleaned.isEmpty else { return }
+    let level = min(max(volume, 0), 1)
 
     let lang = languageCode ?? ListeningLanguage.languageCode(of: ListeningLanguage.primaryLocaleID(for: settings.localeID))
     let key = xaiAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     if settings.voiceEngine == .grok && !key.isEmpty {
-      let played = await speakWithGrok(cleaned, settings: settings, apiKey: key, language: lang)
+      let played = await speakWithGrok(cleaned, settings: settings, apiKey: key, language: lang, volume: level)
       if cancelled || Task.isCancelled { return }
       if played { return }
     }
     if cancelled || Task.isCancelled { return }
     let phoneLocale = ReplyLanguage.speechLocaleID(forLanguage: lang, preferredLocaleID: settings.localeID)
-    await speakWithIPhone(cleaned, voiceID: settings.voiceID, rate: settings.speechRate, localeID: phoneLocale)
+    await speakWithIPhone(cleaned, voiceID: settings.voiceID, rate: settings.speechRate, localeID: phoneLocale, volume: level)
   }
 
   func stop() {
@@ -52,7 +54,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
   /// Returns true if Grok audio was used (played to the end, stopped by the user, or a later
   /// chunk failed after some audio already played). Returns false if the first request failed,
   /// so the caller can fall back to the iPhone voice.
-  private func speakWithGrok(_ text: String, settings: AppSettings, apiKey: String, language lang: String) async -> Bool {
+  private func speakWithGrok(_ text: String, settings: AppSettings, apiKey: String, language lang: String, volume: Float) async -> Bool {
     let chunks = TextCleaner.chunksForTTS(text)
     guard !chunks.isEmpty else { return true }
     let voice = GrokVoice.resolved(settings.grokVoiceID)
@@ -68,20 +70,21 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
         return playedAny
       }
       if cancelled || Task.isCancelled { return true }
-      await playAudio(data)
+      await playAudio(data, volume: volume)
       playedAny = true
       if cancelled || Task.isCancelled { return true }
     }
     return true
   }
 
-  private func playAudio(_ data: Data) async {
+  private func playAudio(_ data: Data, volume: Float) async {
     if cancelled || Task.isCancelled { return }
     await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
       continuation = c
       do {
         let p = try AVAudioPlayer(data: data)
         p.delegate = self
+        p.volume = volume
         p.prepareToPlay()
         player = p
         if !p.play() {
@@ -97,9 +100,10 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
 
   // MARK: - iPhone voice
 
-  private func speakWithIPhone(_ text: String, voiceID: String, rate: Float, localeID: String) async {
+  private func speakWithIPhone(_ text: String, voiceID: String, rate: Float, localeID: String, volume: Float) async {
     if cancelled || Task.isCancelled { return }
     let utterance = AVSpeechUtterance(string: text)
+    utterance.volume = volume
     utterance.rate = min(max(rate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
     utterance.voice = Speaker.voice(id: voiceID, localeID: localeID)
     utterance.preUtteranceDelay = 0.1

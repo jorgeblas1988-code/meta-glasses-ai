@@ -4,20 +4,31 @@ import SwiftUI
 struct ContentView: View {
   @EnvironmentObject var glasses: GlassesManager
   @EnvironmentObject var assistant: AssistantCoordinator
+  @EnvironmentObject var assist: ConversationAssistCoordinator
   @AppStorage(Keys.provider) private var providerRaw = Defaults.provider
   @State private var showSettings = false
   @State private var showPunchLists = false
+  @State private var showAssistHistory = false
+  @State private var showAssistDebug = false
   @State private var typedQuestion = ""
   @State private var typedPunch = ""
 
   private var provider: AIProvider { AIProvider(rawValue: providerRaw) ?? .xai }
 
   var body: some View {
+    TabView {
+      home.tabItem { Label("Home", systemImage: "waveform") }
+      MeetingView().tabItem { Label("Meeting", systemImage: "person.2") }
+    }
+  }
+
+  private var home: some View {
     NavigationStack {
       ScrollView {
         VStack(spacing: 16) {
           providerCard
           glassesCard
+          conversationAssistCard
           punchListCard
           assistantCard
           conversationCard
@@ -33,7 +44,9 @@ struct ContentView: View {
           Button { showSettings = true } label: { Image(systemName: "gearshape") }
         }
       }
-      .sheet(isPresented: $showSettings) { SettingsView().environmentObject(assistant) }
+      .sheet(isPresented: $showSettings, onDismiss: { assist.reloadProfileNote() }) {
+        SettingsView().environmentObject(assistant).environmentObject(assist)
+      }
       .sheet(isPresented: $showPunchLists) { PunchListsView() }
       .sheet(isPresented: Binding(get: { assistant.shareURL != nil }, set: { if !$0 { assistant.shareURL = nil } })) {
         if let url = assistant.shareURL { ActivityShareView(items: [url]) }
@@ -98,6 +111,7 @@ struct ContentView: View {
       }
       if assistant.state.isRunning { LiveTranscriptView(listener: assistant.listener) }
       Button {
+        if assist.isRunning { assist.stop(reason: "the assistant was started") }
         assistant.state.isRunning ? assistant.stop() : assistant.start()
       } label: {
         Text(assistant.state.isRunning ? "Stop listening" : "Start listening")
@@ -220,6 +234,7 @@ struct ContentView: View {
         Text("Walk a site hands-free: each note becomes a photo + controller, station and description, saved on this phone. When you are done, send the list to JB or export a zip for later entry into your punch list site.")
           .font(.footnote).foregroundStyle(.secondary)
         Button {
+          if assist.isRunning { assist.stop(reason: "a punch list was started") }
           assistant.startPunchList()
         } label: {
           Text("Start punch list").frame(maxWidth: .infinity)
@@ -245,6 +260,112 @@ struct ContentView: View {
       Text(k).foregroundStyle(.secondary).frame(width: 110, alignment: .leading)
       Text(v).frame(maxWidth: .infinity, alignment: .leading)
     }.font(.footnote)
+  }
+
+  private var conversationAssistCard: some View {
+    card("Conversation Assist") {
+      HStack {
+        Circle().fill(assistColor).frame(width: 12, height: 12)
+        Text(assist.statusLabel).font(.headline)
+        Spacer()
+      }
+      .onTapGesture(count: 2) { assist.repeatLast() }
+      if assist.isRunning, !assist.liveLine.isEmpty {
+        Text("“\(assist.liveLine)”").font(.footnote).foregroundStyle(.secondary)
+      }
+      Button {
+        toggleAssist()
+      } label: {
+        Text(assist.isRunning ? "Stop Conversation Assist" : "Start Conversation Assist")
+          .frame(maxWidth: .infinity)
+      }
+      .buttonStyle(.borderedProminent)
+      .tint(assist.isRunning ? .red : .teal)
+      .controlSize(.large)
+      .disabled(assistant.punchListActive)
+      Text("No wake word. This does not start Jarvis. It listens for someone else asking you a question and whispers a short answer in the glasses. Start it before you lock the phone. Double-tap this card to repeat the last answer.")
+        .font(.footnote).foregroundStyle(.secondary)
+      if assistant.punchListActive {
+        Text("Stop the punch list before starting Conversation Assist.")
+          .font(.caption).foregroundStyle(.secondary)
+      }
+      if !assist.routeSummary.isEmpty, assist.isRunning {
+        Text(assist.routeSummary).font(.caption2).foregroundStyle(.secondary)
+      }
+      if let banner = assist.routeBanner, assist.isRunning {
+        Text(banner).font(.caption).foregroundStyle(.orange)
+      }
+      Text(assist.enrollmentNote).font(.caption).foregroundStyle(.secondary)
+      if assist.enrollingActive || !assist.enrollmentMessage.isEmpty {
+        ProgressView(value: assist.enrollmentProgress)
+        Text(assist.enrollmentMessage)
+          .font(.caption)
+          .foregroundStyle(assist.enrollmentMessage.contains("try again") || assist.enrollmentMessage.contains("didn't") ? .red : .secondary)
+      }
+      if !assist.enrollmentNote.hasPrefix("Voice enrolled") || assist.isRunning {
+        Button(assist.enrollmentNote.hasPrefix("Voice enrolled") ? "Re-enroll my voice" : "Enroll my voice") {
+          assist.enrollVoice()
+        }
+        .buttonStyle(.bordered)
+        .disabled(assist.phase == .thinking || assist.phase == .speaking)
+      }
+      HStack {
+        Button("Session history") { showAssistHistory = true }
+        Button("Timing") { showAssistDebug = true }
+      }
+      .font(.footnote)
+      .buttonStyle(.bordered)
+      if assist.exchanges.isEmpty {
+        Text("No questions yet.").font(.subheadline).foregroundStyle(.secondary)
+      } else {
+        ForEach(assist.exchanges) { item in
+          VStack(alignment: .leading, spacing: 2) {
+            Text(item.question).font(.subheadline)
+            Text(item.answer).font(.subheadline.bold())
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onTapGesture(count: 2) { assist.repeatLast() }
+        Button("Repeat last answer") { assist.repeatLast() }
+          .buttonStyle(.bordered)
+      }
+    }
+    .sheet(isPresented: $showAssistHistory) { AssistHistoryView().environmentObject(assist) }
+    .sheet(isPresented: $showAssistDebug) { AssistDebugView().environmentObject(assist) }
+    .sheet(isPresented: $assist.showConsent) {
+      ConversationConsentView(
+        onAgree: {
+          if assistant.state.isRunning { assistant.stop() }
+          assist.acceptConsentAndStart()
+        },
+        onNotNow: { assist.showConsent = false }
+      )
+    }
+  }
+
+  private func toggleAssist() {
+    if assist.isRunning {
+      assist.stop(reason: "you tapped Stop")
+      return
+    }
+    if assistant.punchListActive { return }
+    if !ConversationAssistSettings.load().consentAccepted {
+      assist.showConsent = true
+      return
+    }
+    if assistant.state.isRunning { assistant.stop() }
+    assist.start()
+  }
+
+  private var assistColor: Color {
+    switch assist.phase {
+    case .off: return .gray
+    case .listening: return .green
+    case .paused: return .orange
+    case .thinking: return .blue
+    case .speaking: return .purple
+    case .failed: return .red
+    }
   }
 
   private var assistantHelp: String {
@@ -312,6 +433,97 @@ private struct LiveTranscriptView: View {
   var body: some View {
     if !listener.liveTranscript.isEmpty {
       Text("“\(listener.liveTranscript)”").font(.footnote).foregroundStyle(.secondary)
+    }
+  }
+}
+
+private struct AssistHistoryView: View {
+  @EnvironmentObject var assist: ConversationAssistCoordinator
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    NavigationStack {
+      Group {
+        if assist.history.isEmpty {
+          Text("No saved questions yet. Answers stay here after you stop listening. Audio is never stored.")
+            .font(.footnote).foregroundStyle(.secondary).padding()
+        } else {
+          List(assist.history) { item in
+            VStack(alignment: .leading, spacing: 4) {
+              Text(item.question)
+              Text(item.answer).bold()
+              Text(item.at.formatted(date: .omitted, time: .shortened))
+                .font(.caption2).foregroundStyle(.secondary)
+            }
+          }
+        }
+      }
+      .navigationTitle("Session history")
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+        ToolbarItem(placement: .primaryAction) {
+          Button("Clear all", role: .destructive) { assist.clearHistory() }
+            .disabled(assist.history.isEmpty)
+        }
+      }
+    }
+  }
+}
+
+private struct AssistDebugView: View {
+  @EnvironmentObject var assist: ConversationAssistCoordinator
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    NavigationStack {
+      List {
+        if assist.timings.isEmpty {
+          Text("No timed answers yet.").foregroundStyle(.secondary)
+        }
+        ForEach(assist.timings) { item in
+          VStack(alignment: .leading, spacing: 4) {
+            Text(item.question).lineLimit(2)
+            Text("\(item.path)  detect \(item.detectMs) ms · answer \(item.answerMs) ms · speak \(item.speakMs) ms")
+              .font(.caption.monospacedDigit())
+          }
+        }
+        Section("Audio") {
+          if assist.audioLog.isEmpty {
+            Text("No audio log yet.").foregroundStyle(.secondary)
+          }
+          ForEach(Array(assist.audioLog.enumerated()), id: \.offset) { _, line in
+            Text(line).font(.caption2)
+          }
+        }
+      }
+      .navigationTitle("Timing")
+      .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+    }
+  }
+}
+
+private struct ConversationConsentView: View {
+  var onAgree: () -> Void
+  var onNotNow: () -> Void
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 16) {
+          Text(ConversationAssistNotice.body)
+            .font(.body)
+          Button(action: onAgree) {
+            Text("I understand — people with me know")
+              .frame(maxWidth: .infinity)
+          }
+          .buttonStyle(.borderedProminent)
+          Button("Not now", role: .cancel, action: onNotNow)
+            .frame(maxWidth: .infinity)
+        }
+        .padding()
+      }
+      .navigationTitle(ConversationAssistNotice.title)
+      .navigationBarTitleDisplayMode(.inline)
     }
   }
 }

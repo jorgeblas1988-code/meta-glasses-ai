@@ -40,9 +40,10 @@ struct ChatClient {
     question: String,
     imageJPEG: Data?,
     imageDetail: String,
-    timeout: TimeInterval = 60
+    timeout: TimeInterval = 60,
+    allowCapacityRetry: Bool = true
   ) async throws -> String {
-    try await withCapacityRetry(config: config, timeout: timeout) { model in
+    try await withCapacityRetry(config: config, timeout: timeout, allowCapacityRetry: allowCapacityRetry) { model in
       let body = try ChatPayload.requestBody(
         model: model,
         systemPrompt: systemPrompt,
@@ -63,10 +64,13 @@ struct ChatClient {
     question: String,
     imageJPEG: Data?,
     imageDetail: String,
-    tools: [[String: Any]]
+    tools: [[String: Any]],
+    timeout: TimeInterval = 60,
+    maxTurns: Int? = nil,
+    allowCapacityRetry: Bool = true
   ) async throws -> SearchAnswer {
     do {
-      return try await withCapacityRetry(config: config, timeout: 60) { model in
+      return try await withCapacityRetry(config: config, timeout: timeout, allowCapacityRetry: allowCapacityRetry) { model in
         let body = try ResponsesPayload.requestBody(
           model: model,
           systemPrompt: systemPrompt,
@@ -75,8 +79,9 @@ struct ChatClient {
           imageJPEG: imageJPEG,
           imageDetail: imageDetail,
           reasoningEffort: config.reasoningEffort,
-          tools: tools)
-        let data = try await post(path: "/responses", config: config, body: body, timeout: 60)
+          tools: tools,
+          maxTurns: maxTurns ?? SearchTools.maxTurns)
+        let data = try await post(path: "/responses", config: config, body: body, timeout: timeout)
         let parsed = try ResponsesPayload.parse(data)
         return SearchAnswer(text: parsed.text, usage: parsed.usage, fellBackBecause: nil)
       }
@@ -84,7 +89,8 @@ struct ChatClient {
       if ResponsesPayload.shouldFallBackToChat(status: status, message: message) {
         let text = try await ask(
           config: config, systemPrompt: systemPrompt, history: history, question: question,
-          imageJPEG: imageJPEG, imageDetail: imageDetail)
+          imageJPEG: imageJPEG, imageDetail: imageDetail,
+          timeout: timeout, allowCapacityRetry: allowCapacityRetry)
         return SearchAnswer(text: text, usage: SearchUsage(), fellBackBecause: "HTTP \(status): \(APIBusy.stripURLs(message).prefix(120))")
       }
       throw ChatClientError.http(status: status, message: message)
@@ -93,10 +99,15 @@ struct ChatClient {
 
   // MARK: - Capacity retries
 
-  private func withCapacityRetry<T>(config: ProviderConfig, timeout: TimeInterval, attempt: (String) async throws -> T) async throws -> T {
+  private func withCapacityRetry<T>(
+    config: ProviderConfig,
+    timeout: TimeInterval,
+    allowCapacityRetry: Bool = true,
+    attempt: (String) async throws -> T
+  ) async throws -> T {
     guard let key = config.apiKey, !key.isEmpty else { throw ChatClientError.missingKey(config.provider) }
     var lastCapacity: (Int, String)?
-    let delays = APIBusy.retryDelays
+    let delays = allowCapacityRetry ? APIBusy.retryDelays : []
     for i in 0..<(1 + delays.count) {
       if i > 0 {
         let wait = delays[i - 1]
@@ -119,7 +130,7 @@ struct ChatClient {
         throw err
       }
     }
-    if let fallback = APIBusy.fallbackModel(for: config.model) {
+    if allowCapacityRetry, let fallback = APIBusy.fallbackModel(for: config.model) {
       onDiagnostic?("🔎 \(config.provider.shortName) still busy — trying \(fallback)")
       do {
         return try await attempt(fallback)
@@ -161,6 +172,50 @@ struct ChatClient {
                                  message: ChatPayload.parseErrorMessage(from: data) ?? "request failed")
     }
     return data
+  }
+
+  /// Streams `chat/completions` text deltas. One attempt, no capacity retry, so the first sentence can be spoken quickly.
+  func askStream(
+    config: ProviderConfig,
+    systemPrompt: String,
+    question: String,
+    timeout: TimeInterval
+  ) -> AsyncThrowingStream<String, Error> {
+    let session = self.session
+    return AsyncThrowingStream { continuation in
+      let task = Task {
+        do {
+          guard let key = config.apiKey, !key.isEmpty else { throw ChatClientError.missingKey(config.provider) }
+          let body = try ChatPayload.requestBody(
+            model: config.model, systemPrompt: systemPrompt, history: [], question: question,
+            imageJPEG: nil, imageDetail: "low", reasoningEffort: config.reasoningEffort, stream: true)
+          var base = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+          while base.hasSuffix("/") { base.removeLast() }
+          guard let url = URL(string: base + "/chat/completions"), url.scheme?.hasPrefix("http") == true else {
+            throw ChatClientError.badURL(config.baseURL)
+          }
+          var req = URLRequest(url: url, timeoutInterval: timeout)
+          req.httpMethod = "POST"
+          req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+          req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+          req.httpBody = body
+          let (bytes, response) = try await session.bytes(for: req)
+          guard let http = response as? HTTPURLResponse else { throw ChatClientError.network("no HTTP response") }
+          guard (200..<300).contains(http.statusCode) else {
+            throw ChatClientError.http(status: http.statusCode, message: "stream failed")
+          }
+          for try await line in bytes.lines {
+            if Task.isCancelled { break }
+            if ChatStream.isDone(line) { break }
+            if let delta = ChatStream.delta(from: line) { continuation.yield(delta) }
+          }
+          continuation.finish()
+        } catch {
+          continuation.finish(throwing: error)
+        }
+      }
+      continuation.onTermination = { _ in task.cancel() }
+    }
   }
 }
 

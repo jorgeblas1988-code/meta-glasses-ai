@@ -59,9 +59,9 @@
 	<key>NSCameraUsageDescription</key>
 	<string>The camera reads a QR code to import your Send to JB link settings.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>The glasses' microphone listens for your wake word and your question.</string>
+	<string>The glasses' microphone listens for your wake word and your question, or follows a conversation in Conversation Assist. Audio is not saved.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Speech recognition runs on your iPhone to detect your wake word and transcribe your question.</string>
+	<string>Speech recognition runs on your iPhone to detect your wake word, transcribe your question, or follow a conversation in Conversation Assist. Transcripts stay in memory only.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -77,6 +77,8 @@
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
 	</array>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>processing</string>

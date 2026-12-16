@@ -12,10 +12,15 @@ enum Earcon {
   /// Distinct from the listening chime: three quick rising notes. Played before a JB reply is read aloud.
   static func playReply() { play(replyWAV) }
 
-  private static func play(_ wav: Data) {
+  /// Quieter two-note cue played before a Conversation Assist whisper. `volume` follows the Settings slider.
+  static func playAssist(volume: Float) {
+    play(assistWAV, volume: min(max(volume, 0.05), 0.45))
+  }
+
+  private static func play(_ wav: Data, volume: Float = 1) {
     do {
       let p = try AVAudioPlayer(data: wav)
-      p.volume = 1.0
+      p.volume = volume
       p.prepareToPlay()
       guard p.play() else { throw NSError(domain: "Earcon", code: 1) }
       player = p
@@ -27,8 +32,9 @@ enum Earcon {
   /// 16-bit mono 22.05 kHz WAV: 660 Hz then 880 Hz, ~0.26 s total, with short fades to avoid clicks.
   private static let chimeWAV: Data = wav(notes: [(660, 0.11), (880, 0.15)])
   private static let replyWAV: Data = wav(notes: [(523, 0.08), (659, 0.08), (784, 0.08), (1047, 0.16)])
+  private static let assistWAV: Data = wav(notes: [(440, 0.06), (554, 0.08)], gain: 0.28)
 
-  private static func wav(notes: [(freq: Double, seconds: Double)]) -> Data {
+  private static func wav(notes: [(freq: Double, seconds: Double)], gain: Double = 0.6) -> Data {
     let rate = 22_050.0
     var samples: [Int16] = []
     for note in notes {
@@ -36,7 +42,7 @@ enum Earcon {
       for i in 0..<n {
         let t = Double(i) / rate
         let fade = min(1, Double(i) / 220, Double(n - i) / 330)
-        let v = sin(2 * .pi * note.freq * t) * 0.6 * fade
+        let v = sin(2 * .pi * note.freq * t) * gain * fade
         samples.append(Int16(v * Double(Int16.max)))
       }
     }
