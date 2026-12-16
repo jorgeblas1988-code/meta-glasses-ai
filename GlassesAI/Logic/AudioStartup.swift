@@ -15,6 +15,26 @@ public enum AudioStartup {
   public static func isUsable(_ format: Format) -> Bool {
     format.sampleRate >= 8_000 && format.channels >= 1
   }
+}
+
+/// What the microphone tap is allowed to do. Installing with 0 Hz, or installing a second tap, crashes.
+public enum CaptureTap {
+  public enum Plan: Equatable, Sendable {
+    case wait
+    case install(sampleRate: Double, channels: Int)
+    case removeExisting
+  }
+
+  public static func plan(outputSampleRate: Double, outputChannels: Int, tapInstalled: Bool) -> Plan {
+    if tapInstalled { return .removeExisting }
+    guard AudioStartup.isUsable(AudioStartup.Format(sampleRate: outputSampleRate, channels: outputChannels)) else {
+      return .wait
+    }
+    return .install(sampleRate: outputSampleRate, channels: outputChannels)
+  }
+}
+
+public extension AudioStartup {
 
   /// Tried in order. Later steps drop the pieces that throw -50 on Bluetooth HFP.
   public static let attemptNames: [String] = [

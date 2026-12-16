@@ -22,6 +22,7 @@ enum AudioRoute {
     var outputPortName: String
     var inputType: String
     var outputType: String
+    var inputUID: String
     var glassesInputActive: Bool
     var externalInputActive: Bool
     var glassesConnected: Bool
@@ -94,6 +95,32 @@ enum AudioRoute {
       applyPreferred: true,
       requireHeadset: !allowPhoneFallback
     )
+  }
+
+  /// Meeting capture. No `.mixWithOthers` and no `.duckOthers`, so Music, Spotify, and YouTube pause.
+  /// The session stays active until the meeting ends; this app does not resume the other audio itself.
+  @discardableResult
+  static func configureForMeeting(allowPhoneFallback: Bool, preferred: PreferredAudioDevice) throws -> Snapshot {
+    clearHardwarePreferences(log: { _ in })
+    let attempts: [(String, Bool)] = [
+      ("exclusive HFP + preferred input", true),
+      ("exclusive HFP, no preferred input", false),
+    ]
+    var last: Error?
+    for attempt in attempts {
+      do {
+        return try applySession(
+          allowPhoneFallback: allowPhoneFallback,
+          preferred: preferred,
+          options: [.allowBluetoothHFP],
+          applyPreferred: attempt.1,
+          requireHeadset: false
+        )
+      } catch {
+        last = error
+      }
+    }
+    throw last ?? RouteError.glassesMicUnavailable
   }
 
   /// Mode is always `.default`. `.voiceChat` and `.measurement` plus A2DP throw -50 on HFP.
@@ -185,6 +212,7 @@ enum AudioRoute {
       outputPortName: output?.portName ?? "",
       inputType: input?.portType.rawValue ?? "",
       outputType: output?.portType.rawValue ?? "",
+      inputUID: input?.uid ?? "",
       glassesInputActive: glassesIn,
       externalInputActive: external,
       glassesConnected: glassesIn || glassesOut || glassesAvailable

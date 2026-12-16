@@ -16,6 +16,9 @@ final class MeetingCoordinator: ObservableObject {
   @Published var shareURL: URL?
   @Published var showIdlePrompt = false
   @Published var capturePaused = false
+  @Published var inputLevel: Double = 0
+  @Published var noAudioWarning = false
+  @Published var listeningTitle = "No meeting"
 
   private let client = ChatClient()
   private let requestBox = MeetingRequestBox()
@@ -26,6 +29,17 @@ final class MeetingCoordinator: ObservableObject {
   private var loop: Task<Void, Never>?
   private var ownMic = false
   private var generation = 0
+  private var starting = false
+  private var suppressRoute = false
+  private var phoneFallback = false
+  private var allowOnDevice = true
+  private var recognitionFailures = 0
+  private var routeGate = RouteChangeGate()
+  private var routeFlush: Task<Void, Never>?
+  private var lastAudible = Date()
+  private var micRun = 0
+  private var lastRecover = Date.distantPast
+  private let levelMeter = MeetingLevelMeter()
 
   init() {
     let prefs = MeetingPreferences.load()
@@ -45,19 +59,31 @@ final class MeetingCoordinator: ObservableObject {
   var recentContext: String { engine.session?.transcriptText(limit: 2500) ?? "" }
 
   func start(title: String) {
-    guard engine.session?.isOpen != true else { return }
+    guard engine.session?.isOpen != true, !starting else { return }
     engine.idleLimit = MeetingPreferences.load().idleLimit
+    starting = true
+    suppressRoute = true
+    noAudioWarning = false
+    inputLevel = 0
+    phoneFallback = false
+    allowOnDevice = true
+    recognitionFailures = 0
     let device = currentDevice()
     let source = MeetingSourceMap.source(for: device.kind)
     _ = engine.start(title: title, source: source, device: device.badge, at: Date())
-    statusLabel = "Recording meeting"
+    statusLabel = "Starting…"
+    listeningTitle = "Starting…"
+    deviceBadge = device.badge
     capturePaused = false
     persist()
     observe()
-    AssistLiveActivity.start(status: "Recording meeting")
-    AssistLiveActivity.update(status: "Recording meeting", lastAnswer: device.badge, source: device.badge)
+    AssistLiveActivity.start(status: "Starting…")
     if MeetingRuntime.assistIsRunning() {
-      statusLabel = "Recording meeting — using Conversation Assist mic"
+      starting = false
+      suppressRoute = false
+      listeningTitle = "Listening via \(device.badge)"
+      statusLabel = "Listening via \(device.badge)"
+      AssistLiveActivity.update(status: statusLabel, lastAnswer: "", source: device.badge)
     } else {
       loop = Task { await self.runMic() }
     }
@@ -68,8 +94,12 @@ final class MeetingCoordinator: ObservableObject {
     guard engine.session?.isOpen == true else { return }
     _ = engine.end(at: Date())
     stopMic()
+    releaseMeetingAudio()
     showIdlePrompt = false
+    noAudioWarning = false
+    starting = false
     statusLabel = "Meeting ended"
+    listeningTitle = deviceBadge
     capturePaused = false
     AssistLiveActivity.end()
     if let session = engine.session {
@@ -77,6 +107,17 @@ final class MeetingCoordinator: ObservableObject {
       persist()
       Task { await self.summarize(session) }
     }
+  }
+
+  func usePhoneMicrophone() {
+    guard engine.session?.isOpen == true, !capturePaused else { return }
+    phoneFallback = true
+    noAudioWarning = false
+    statusLabel = "Starting…"
+    listeningTitle = "Starting…"
+    loop?.cancel()
+    stopMic()
+    loop = Task { await self.runMic() }
   }
 
   func pick(source: MeetingSource) {
@@ -136,35 +177,109 @@ final class MeetingCoordinator: ObservableObject {
   // MARK: - Mic
 
   private func runMic() async {
+    micRun += 1
+    let run = micRun
+    suppressRoute = true
+    starting = true
+    statusLabel = "Starting…"
+    listeningTitle = "Starting…"
     do {
+      // Speech and microphone permission dialogs stay on the main actor.
       try await ConversationAssistPermissions.request()
-      let preferred = MeetingPreferences.load().preferredDevice
-      let snap = try AudioRoute.configure(allowPhoneFallback: AppSettings.load().allowPhoneMic, preferred: preferred)
+      guard engine.session?.isOpen == true else { return }
+      requestBox.set(nil)
+      let box = requestBox
+      let meter = levelMeter
+      let preferred: PreferredAudioDevice = phoneFallback ? .builtInMic : MeetingPreferences.load().preferredDevice
+      try await AudioCapture.shared.start(
+        owner: .meeting,
+        allowPhone: phoneFallback || AppSettings.load().allowPhoneMic,
+        preferred: preferred,
+        exclusive: true,
+        onPCM: { floats, _ in meter.set(Self.rms(floats)) },
+        onSpeech: { buffer in box.append(buffer) },
+        log: { _ in }
+      )
+      guard engine.session?.isOpen == true else {
+        AudioCapture.shared.stop(owner: .meeting)
+        return
+      }
+      beginRecognition()
+      let snap = AudioRoute.snapshot()
+      let label = label(for: snap)
+      engine.adoptInitialInput(portUID: snap.inputUID, source: MeetingSourceMap.source(for: label.kind), device: label.badge)
+      routeGate.reset(uid: snap.inputUID)
       applyDevice(snap)
+      ownMic = true
+      starting = false
+      suppressRoute = false
+      lastAudible = Date()
+      noAudioWarning = false
+      let title = "Listening via \(deviceBadge)"
+      statusLabel = title
+      listeningTitle = title
+      BackgroundAudioKeeper.shared.start()
+      AssistLiveActivity.update(status: title, lastAnswer: "", source: deviceBadge)
+      await listenLoop(run: run)
+    } catch {
+      starting = false
+      suppressRoute = false
+      ownMic = false
+      let ns = error as NSError
+      let message = AudioStartup.friendlyMessage(domain: ns.domain, code: ns.code)
+      statusLabel = message
+      listeningTitle = message
+    }
+  }
+
+  private func listenLoop(run: Int) async {
+    var last = ""
+    var changed = Date()
+    var started = Date()
+    while !Task.isCancelled, run == micRun, ownMic, engine.session?.isOpen == true, !capturePaused {
+      try? await Task.sleep(nanoseconds: 300_000_000)
+      guard !Task.isCancelled, run == micRun else { return }
+      let level = levelMeter.get()
+      inputLevel = min(1, Double(level) * 8)
+      if level >= MeetingAudioPolicy.audibleFloor {
+        lastAudible = Date()
+        noAudioWarning = false
+      } else if Date().timeIntervalSince(lastAudible) >= MeetingAudioPolicy.silenceLimit {
+        noAudioWarning = true
+      }
+      let text = liveLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      if text != last { last = text; changed = Date() }
+      let idle = Date().timeIntervalSince(changed)
+      if !text.isEmpty, idle >= Endpointing.silence(for: text) {
+        noteUtterance(text: text, pitchHz: nil)
+        liveLine = ""
+        last = ""
+        beginRecognition()
+        started = Date()
+      } else if recognitionFailures < 3, RecognizerHealth.shouldRestart(taskAge: Date().timeIntervalSince(started), idle: idle) {
+        beginRecognition()
+        started = Date()
+      }
+      if ownMic, !AudioCapture.shared.isRunning, !suppressRoute, Date().timeIntervalSince(lastRecover) > 2 {
+        lastRecover = Date()
+        await recoverCapture()
+        started = Date()
+      }
+    }
+  }
+
+  private func recoverCapture() async {
+    suppressRoute = true
+    defer { suppressRoute = false }
+    do {
+      requestBox.set(nil)
       try await installTap()
       beginRecognition()
-      ownMic = true
-      statusLabel = "Recording meeting"
-      BackgroundAudioKeeper.shared.start()
-      var last = ""
-      var changed = Date()
-      var started = Date()
-      while !Task.isCancelled, ownMic, engine.session?.isOpen == true, !capturePaused {
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        let text = liveLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text != last { last = text; changed = Date() }
-        let idle = Date().timeIntervalSince(changed)
-        if !text.isEmpty, idle >= Endpointing.silence(for: text) {
-          noteUtterance(text: text, pitchHz: nil)
-          liveLine = ""
-          last = ""
-          beginRecognition()
-          started = Date()
-        } else if RecognizerHealth.shouldRestart(taskAge: Date().timeIntervalSince(started), idle: idle) {
-          beginRecognition()
-          started = Date()
-        }
-      }
+      let snap = AudioRoute.snapshot()
+      routeGate.reset(uid: snap.inputUID)
+      engine.adoptInitialInput(portUID: snap.inputUID, source: MeetingSourceMap.source(for: label(for: snap).kind), device: label(for: snap).badge)
+      applyDevice(snap)
+      lastAudible = Date()
     } catch {
       let ns = error as NSError
       statusLabel = AudioStartup.friendlyMessage(domain: ns.domain, code: ns.code)
@@ -173,22 +288,33 @@ final class MeetingCoordinator: ObservableObject {
 
   private func stopMic() {
     generation += 1
+    requestBox.set(nil)
     recognition?.cancel()
     recognition = nil
     request = nil
-    requestBox.set(nil)
     AudioCapture.shared.stop(owner: .meeting)
     ownMic = false
     liveLine = ""
+    inputLevel = 0
+  }
+
+  /// Other apps may offer to resume. Not called while Conversation Assist still needs the microphone.
+  private func releaseMeetingAudio() {
+    guard !MeetingRuntime.assistIsRunning() else { return }
+    BackgroundAudioKeeper.shared.stop()
+    AudioRoute.deactivate()
   }
 
   private func installTap() async throws {
     let box = requestBox
+    let meter = levelMeter
+    let preferred: PreferredAudioDevice = phoneFallback ? .builtInMic : MeetingPreferences.load().preferredDevice
     try await AudioCapture.shared.start(
       owner: .meeting,
-      allowPhone: AppSettings.load().allowPhoneMic,
-      preferred: MeetingPreferences.load().preferredDevice,
-      onPCM: { _, _ in },
+      allowPhone: phoneFallback || AppSettings.load().allowPhoneMic,
+      preferred: preferred,
+      exclusive: true,
+      onPCM: { floats, _ in meter.set(Self.rms(floats)) },
       onSpeech: { buffer in box.append(buffer) },
       log: { _ in }
     )
@@ -199,25 +325,42 @@ final class MeetingCoordinator: ObservableObject {
     let gen = generation
     recognition?.cancel()
     guard let rec = SFSpeechRecognizer(locale: Locale(identifier: locale)), rec.isAvailable else {
-      statusLabel = "Speech recognizer unavailable"
+      statusLabel = "Speech recognition isn't available. Turn it on for Glasses AI in Settings."
       return
     }
     let req = SFSpeechAudioBufferRecognitionRequest()
     req.shouldReportPartialResults = true
     req.taskHint = .dictation
     req.addsPunctuation = true
-    if rec.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+    if allowOnDevice, rec.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
     request = req
     requestBox.set(req)
     recognition = rec.recognitionTask(with: req) { [weak self] result, error in
       let text = result?.bestTranscription.formattedString ?? ""
-      let ended = error != nil || (result?.isFinal ?? false)
+      let failed = error != nil
       Task { @MainActor in
         guard let self, gen == self.generation else { return }
-        if !text.isEmpty { self.liveLine = text }
-        _ = ended
+        if !text.isEmpty {
+          self.liveLine = text
+          self.recognitionFailures = 0
+        }
+        guard failed, text.isEmpty else { return }
+        self.recognitionFailures += 1
+        if self.recognitionFailures == 1, self.allowOnDevice {
+          self.allowOnDevice = false
+          self.beginRecognition()
+        } else if self.recognitionFailures >= 3 {
+          self.statusLabel = "Listening via \(self.deviceBadge). Speech recognition isn't receiving words."
+        }
       }
     }
+  }
+
+  nonisolated private static func rms(_ samples: [Float]) -> Float {
+    guard !samples.isEmpty else { return 0 }
+    var sum: Float = 0
+    for value in samples { sum += value * value }
+    return (sum / Float(samples.count)).squareRoot()
   }
 
   private func loopIdle() {
@@ -253,15 +396,50 @@ final class MeetingCoordinator: ObservableObject {
   }
 
   private func routeChanged() {
+    if suppressRoute || starting { return }
     let snap = AudioRoute.snapshot()
-    applyDevice(snap)
-    guard engine.session?.isOpen == true, !capturePaused else { return }
-    let label = AudioDeviceClassifier.classify(portName: snap.inputPortName, portType: snap.inputType)
-    let source = MeetingSourceMap.source(for: label.kind)
-    let step = engine.signal(.sourceChanged(source, device: label.badge), at: Date(), timeZone: .current)
+    guard engine.session?.isOpen == true, !capturePaused else {
+      applyDevice(snap)
+      return
+    }
+    if routeGate.note(uid: snap.inputUID, at: Date()) {
+      acceptRoute(snap)
+    } else if !routeGate.stagedUID.isEmpty {
+      scheduleRouteFlush()
+    } else if ownMic, !AudioCapture.shared.isRunning, Date().timeIntervalSince(lastRecover) > 2 {
+      lastRecover = Date()
+      Task { await self.recoverCapture() }
+    }
+  }
+
+  private func scheduleRouteFlush() {
+    routeFlush?.cancel()
+    routeFlush = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 700_000_000)
+      guard let self, !Task.isCancelled, !self.suppressRoute else { return }
+      let snap = AudioRoute.snapshot()
+      guard self.routeGate.flush(at: Date()) else { return }
+      self.acceptRoute(snap)
+    }
+  }
+
+  private func acceptRoute(_ snap: AudioRoute.Snapshot) {
+    let device = label(for: snap)
+    let step = engine.noteInputPort(
+      portUID: snap.inputUID,
+      source: MeetingSourceMap.source(for: device.kind),
+      device: device.badge,
+      at: Date(),
+      timeZone: .current)
     apply(step)
+    applyDevice(snap)
+    let title = "Listening via \(deviceBadge)"
+    statusLabel = title
+    listeningTitle = title
     persist()
-    _ = try? AudioRoute.reassert(allowPhoneFallback: AppSettings.load().allowPhoneMic, preferred: MeetingPreferences.load().preferredDevice, reason: "meeting route")
+    AssistLiveActivity.update(status: title, lastAnswer: "", source: deviceBadge)
+    guard ownMic else { return }
+    Task { await self.recoverCapture() }
   }
 
   /// iOS does not name the other app. A session interruption is treated as Zoom or a phone call holding the mic.
@@ -270,7 +448,8 @@ final class MeetingCoordinator: ObservableObject {
     stopMic()
     let step = engine.signal(.zoomBegan, at: Date(), timeZone: .current)
     capturePaused = true
-    statusLabel = "Zoom or call — capture paused"
+    listeningTitle = "Zoom or call — capture paused"
+    statusLabel = listeningTitle
     apply(step)
     AssistLiveActivity.update(status: statusLabel, lastAnswer: "", source: "Zoom (paused capture)")
     persist()
@@ -286,16 +465,25 @@ final class MeetingCoordinator: ObservableObject {
     apply(step)
     persist()
     resumeOwnMicIfNeeded()
-    AssistLiveActivity.update(status: "Recording meeting", lastAnswer: "", source: device.badge)
+    let title = "Listening via \(device.badge)"
+    statusLabel = title
+    listeningTitle = title
+    AssistLiveActivity.update(status: title, lastAnswer: "", source: device.badge)
+  }
+
+  private func label(for snap: AudioRoute.Snapshot) -> AudioDeviceLabel {
+    if snap.inputPortName.isEmpty { return AudioDeviceLabel(kind: .builtInMic, name: "iPhone microphone") }
+    return AudioDeviceClassifier.classify(portName: snap.inputPortName, portType: snap.inputType)
   }
 
   private func applyDevice(_ snap: AudioRoute.Snapshot) {
-    let label = AudioDeviceClassifier.classify(portName: snap.inputPortName, portType: snap.inputType)
-    deviceBadge = snap.inputPortName.isEmpty ? "No input" : label.badge
+    let label = label(for: snap)
+    deviceBadge = snap.inputPortName.isEmpty ? "iPhone microphone" : label.badge
+    if !starting { listeningTitle = "Listening via \(deviceBadge)" }
     routeBanner = AudioDeviceClassifier.banner(
       active: snap.inputPortName.isEmpty ? nil : label,
-      preferred: MeetingPreferences.load().preferredDevice,
-      allowPhoneFallback: AppSettings.load().allowPhoneMic)
+      preferred: phoneFallback ? .builtInMic : MeetingPreferences.load().preferredDevice,
+      allowPhoneFallback: phoneFallback || AppSettings.load().allowPhoneMic)
   }
 
   private func currentDevice() -> AudioDeviceLabel {
@@ -312,6 +500,7 @@ final class MeetingCoordinator: ObservableObject {
 
   private func endAlreadyClosed() {
     stopMic()
+    releaseMeetingAudio()
     statusLabel = "Meeting ended"
     AssistLiveActivity.end()
     if let session = engine.session {
@@ -322,8 +511,11 @@ final class MeetingCoordinator: ObservableObject {
   }
 
   private func summarize(_ session: MeetingSession) async {
-    let transcript = session.transcriptText()
-    guard !transcript.isEmpty else { return }
+    if let placeholder = MeetingAudioPolicy.placeholderIfSilent(session) {
+      store(notes: placeholder, id: session.id)
+      return
+    }
+    let transcript = MeetingAudioPolicy.spokenText(session)
     var cfg = AppSettings.load().config(for: .xai)
     cfg.model = ConversationAssistModel.model(configured: cfg.model)
     cfg.reasoningEffort = "low"
@@ -332,22 +524,25 @@ final class MeetingCoordinator: ObservableObject {
       let raw = try await client.ask(
         config: cfg, systemPrompt: MeetingNotes.promptPreamble, history: [], question: transcript,
         imageJPEG: nil, imageDetail: "low", timeout: 40, allowCapacityRetry: false)
-      let notes = MeetingNotes.parse(raw)
-      if var current = engine.session, current.id == session.id {
-        current.summary = notes.summary
-        current.actionItems = notes.actionItems
-        current.decisions = notes.decisions
-        engine.session = current
-      }
-      if let index = past.firstIndex(where: { $0.id == session.id }) {
-        past[index].summary = notes.summary
-        past[index].actionItems = notes.actionItems
-        past[index].decisions = notes.decisions
-      }
-      persist()
+      store(notes: MeetingNotes.parse(raw), id: session.id)
     } catch {
       statusLabel = "Transcript saved. Summary failed: \(error.localizedDescription)"
     }
+  }
+
+  private func store(notes: MeetingNotes, id: UUID) {
+    if var current = engine.session, current.id == id {
+      current.summary = notes.summary
+      current.actionItems = notes.actionItems
+      current.decisions = notes.decisions
+      engine.session = current
+    }
+    if let index = past.firstIndex(where: { $0.id == id }) {
+      past[index].summary = notes.summary
+      past[index].actionItems = notes.actionItems
+      past[index].decisions = notes.decisions
+    }
+    persist()
   }
 
   func exportCurrent() {
@@ -377,6 +572,13 @@ enum MeetingRuntime {
   }
 
   static func recentContext() -> String { meeting?.recentContext ?? "" }
+}
+
+private final class MeetingLevelMeter: @unchecked Sendable {
+  private let lock = NSLock()
+  private var rms: Float = 0
+  func set(_ value: Float) { lock.lock(); rms = value; lock.unlock() }
+  func get() -> Float { lock.lock(); defer { lock.unlock() }; return rms }
 }
 
 private final class MeetingRequestBox: @unchecked Sendable {

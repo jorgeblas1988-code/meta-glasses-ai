@@ -131,6 +131,88 @@ final class MeetingTranscriptTests: XCTestCase {
     XCTAssertEqual(MeetingSourceMap.source(for: .airPods), .inPerson)
     XCTAssertEqual(MeetingSourceMap.source(for: .builtInMic), .phoneMic)
   }
+
+  func testStartIgnoresRouteFlapAndSamePortDoesNotSwitch() {
+    var machine = MeetingStartMachine()
+    machine.tapStart()
+    XCTAssertEqual(machine.phase, .starting)
+    machine.routeWhileStarting()
+    machine.routeWhileStarting()
+    XCTAssertEqual(machine.ignoredRoutes, 2)
+    XCTAssertEqual(machine.phase, .starting)
+    machine.captureReady(device: "Jorge's AirPods Pro (AirPods)")
+    XCTAssertEqual(machine.phase, .listening("Jorge's AirPods Pro (AirPods)"))
+    machine.tapStart()
+    XCTAssertEqual(machine.phase, .listening("Jorge's AirPods Pro (AirPods)"))
+
+    var engine = MeetingEngine()
+    _ = engine.start(title: "Meeting", source: .phoneMic, device: "iPhone microphone", at: date(hour: 9, minute: 38))
+    engine.adoptInitialInput(portUID: "airpods-pro", source: .inPerson, device: "Jorge's AirPods Pro (AirPods)")
+    XCTAssertEqual(engine.session?.segments.count, 1)
+    XCTAssertEqual(engine.session?.segments.first?.deviceLabel, "Jorge's AirPods Pro (AirPods)")
+    XCTAssertNil(engine.session?.segments.first?.switchNote)
+    XCTAssertEqual(
+      engine.noteInputPort(portUID: "airpods-pro", source: .inPerson, device: "Jorge's AirPods Pro (AirPods)", at: date(hour: 9, minute: 39), timeZone: utc),
+      .none)
+    XCTAssertEqual(engine.session?.segments.count, 1)
+    let glasses = engine.noteInputPort(portUID: "glasses-07f3", source: .inPerson, device: "Meta Glasses 07F3 (Meta glasses)", at: date(hour: 9, minute: 40), timeZone: utc)
+    XCTAssertEqual(glasses, .divider("Switched to Meta Glasses 07F3 (Meta glasses), 9:40 AM"))
+    XCTAssertEqual(
+      engine.noteInputPort(portUID: "glasses-07f3", source: .inPerson, device: "Meta Glasses 07F3 (Meta glasses)", at: date(hour: 9, minute: 41), timeZone: utc),
+      .none)
+    XCTAssertEqual(engine.session?.segments.count, 2)
+
+    var gate = RouteChangeGate()
+    let t = date(hour: 9, minute: 38)
+    XCTAssertTrue(gate.note(uid: "airpods-pro", at: t))
+    XCTAssertFalse(gate.note(uid: "airpods-pro", at: t.addingTimeInterval(0.1)))
+    XCTAssertFalse(gate.note(uid: "builtin", at: t.addingTimeInterval(0.2)))
+    XCTAssertFalse(gate.note(uid: "airpods-pro", at: t.addingTimeInterval(0.3)))
+    XCTAssertFalse(gate.flush(at: t.addingTimeInterval(1)))
+    XCTAssertEqual(gate.portUID, "airpods-pro")
+  }
+
+  func testSilentMeetingNotesIgnoreSwitchMarkers() {
+    var engine = MeetingEngine()
+    _ = engine.start(title: "Meeting", source: .phoneMic, device: "iPhone microphone", at: date(hour: 9, minute: 33))
+    _ = engine.noteInputPort(portUID: "a", source: .inPerson, device: "Meta Glasses 07F3 (Meta glasses)", at: date(hour: 9, minute: 33), timeZone: utc)
+    _ = engine.noteInputPort(portUID: "b", source: .inPerson, device: "Meta Glasses 07F3 (Meta glasses)", at: date(hour: 9, minute: 34), timeZone: utc)
+    let session = engine.session!
+    XCTAssertTrue(session.transcriptText().contains("Switched to"))
+    XCTAssertTrue(MeetingAudioPolicy.spokenText(session).isEmpty)
+    let notes = MeetingAudioPolicy.placeholderIfSilent(session)
+    XCTAssertEqual(notes?.summary, "No speech captured yet")
+    XCTAssertEqual(notes?.actionItems, [])
+    XCTAssertEqual(notes?.decisions, [])
+    engine.addLine(speaker: "Others", text: "The valve is open.", at: date(hour: 9, minute: 35))
+    XCTAssertNil(MeetingAudioPolicy.placeholderIfSilent(engine.session!))
+    XCTAssertTrue(MeetingAudioPolicy.spokenText(engine.session!).contains("The valve is open."))
+    XCTAssertFalse(MeetingAudioPolicy.spokenText(engine.session!).contains("Switched"))
+    XCTAssertTrue(MeetingAudioPolicy.interruptsOtherPlayback())
+    XCTAssertFalse(MeetingAudioPolicy.mixesWithOthers)
+    XCTAssertFalse(MeetingAudioPolicy.ducksOthers)
+    XCTAssertTrue(MeetingAudioPolicy.notifiesOthersWhenMeetingEnds)
+  }
+
+  func testSpeechPipeAndTapGuards() {
+    var pipe = MeetingSpeechPipe()
+    XCTAssertFalse(pipe.append(frames: 1600))
+    pipe.openRequest()
+    XCTAssertTrue(pipe.append(frames: 1600))
+    pipe.partial("hello from the room")
+    XCTAssertEqual(pipe.live, "hello from the room")
+    pipe.commit()
+    XCTAssertEqual(pipe.lines, ["hello from the room"])
+    XCTAssertTrue(pipe.live.isEmpty)
+    var failed = MeetingStartMachine()
+    failed.tapStart()
+    failed.captureFailed("The microphone format wasn't ready. Tap Start meeting again.")
+    XCTAssertEqual(failed.phase, .failed("The microphone format wasn't ready. Tap Start meeting again."))
+    XCTAssertEqual(CaptureTap.plan(outputSampleRate: 0, outputChannels: 0, tapInstalled: false), .wait)
+    XCTAssertEqual(CaptureTap.plan(outputSampleRate: 16_000, outputChannels: 1, tapInstalled: true), .removeExisting)
+    XCTAssertEqual(CaptureTap.plan(outputSampleRate: 16_000, outputChannels: 1, tapInstalled: false), .install(sampleRate: 16_000, channels: 1))
+    XCTAssertEqual(CaptureTap.plan(outputSampleRate: 8_000, outputChannels: 1, tapInstalled: false), .install(sampleRate: 8_000, channels: 1))
+  }
 }
 
 final class AudioDeviceTests: XCTestCase {

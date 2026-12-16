@@ -13,8 +13,17 @@ struct MeetingView: View {
     NavigationStack {
       List {
         Section {
-          Text(meeting.deviceBadge).font(.subheadline.bold())
+          Text(meeting.engine.session?.isOpen == true ? meeting.listeningTitle : meeting.deviceBadge)
+            .font(.headline)
           Text(meeting.statusLabel).font(.footnote).foregroundStyle(.secondary)
+          if meeting.engine.session?.isOpen == true, !meeting.capturePaused {
+            LevelMeterBar(level: meeting.inputLevel)
+          }
+          if meeting.noAudioWarning {
+            Text("No audio from \(meeting.deviceBadge).")
+              .font(.caption).foregroundStyle(.orange)
+            Button("Use iPhone microphone") { meeting.usePhoneMicrophone() }
+          }
           if let banner = meeting.routeBanner {
             Text(banner).font(.caption).foregroundStyle(.orange)
           }
@@ -50,11 +59,11 @@ struct MeetingView: View {
               Text(meeting.liveLine).foregroundStyle(.secondary)
             }
           }
-          if !session.summary.isEmpty || !session.actionItems.isEmpty {
+          if !session.summary.isEmpty || !session.actionItems.isEmpty || !session.decisions.isEmpty {
             Section("Notes") {
               if !session.summary.isEmpty { Text(session.summary) }
-              ForEach(session.actionItems, id: \.self) { Text("• \($0)") }
-              ForEach(session.decisions, id: \.self) { Text("Decision: \($0)") }
+              ForEach(session.actionItems.filter { !$0.isEmpty && $0 != "-" }, id: \.self) { Text("• \($0)") }
+              ForEach(session.decisions.filter { !$0.isEmpty && $0 != "-" }, id: \.self) { Text("Decision: \($0)") }
               Button("Share markdown") { meeting.exportCurrent() }
             }
           }
@@ -95,7 +104,22 @@ struct MeetingView: View {
     }
   }
 
-  private var sourceBinding: Binding<MeetingSource> {
+  private struct LevelMeterBar: View {
+  var level: Double
+  var body: some View {
+    GeometryReader { geo in
+      ZStack(alignment: .leading) {
+        Capsule().fill(Color.secondary.opacity(0.25))
+        Capsule().fill(Color.green)
+          .frame(width: max(4, geo.size.width * CGFloat(min(1, max(0, level)))))
+      }
+    }
+    .frame(height: 8)
+    .accessibilityLabel("Microphone level")
+  }
+}
+
+private var sourceBinding: Binding<MeetingSource> {
     Binding(
       get: { meeting.engine.session?.segments.last?.source ?? .inPerson },
       set: { meeting.pick(source: $0) }

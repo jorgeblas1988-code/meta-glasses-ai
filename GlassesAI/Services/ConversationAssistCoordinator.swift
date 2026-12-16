@@ -699,7 +699,7 @@ final class ConversationAssistCoordinator: ObservableObject {
             samples.append(floats)
           },
           onSpeech: { _ in },
-          log: { self.appendAudioLog($0) }
+          log: { line in Task { @MainActor in self.appendAudioLog(line) } }
         )
       } catch {
         let ns = error as NSError
@@ -897,7 +897,7 @@ final class ConversationAssistCoordinator: ObservableObject {
         samples.append(floats)
       },
       onSpeech: { buffer in box.append(buffer) },
-      log: { self.appendAudioLog($0) }
+      log: { line in Task { @MainActor in self.appendAudioLog(line) } }
     )
   }
 

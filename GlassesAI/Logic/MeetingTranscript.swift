@@ -131,10 +131,36 @@ public struct MeetingEngine: Equatable, Sendable {
   public var idleLimit: TimeInterval
   public var idlePromptDue: Bool
   public private(set) var lastActivity: Date?
+  /// Last input port that was accepted. Same UID never opens another segment.
+  public private(set) var inputPortUID: String = ""
 
   public init(idleLimit: TimeInterval = 30 * 60) {
     self.idleLimit = idleLimit
     self.idlePromptDue = false
+  }
+
+  /// The route settled after startup. Rename the empty opening segment instead of logging a switch.
+  public mutating func adoptInitialInput(portUID: String, source: MeetingSource, device: String) {
+    let uid = portUID.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !uid.isEmpty { inputPortUID = uid }
+    guard var current = session, current.isOpen,
+          current.segments.count == 1,
+          var first = current.segments.first,
+          first.lines.isEmpty, first.switchNote == nil else { return }
+    first.source = source
+    first.deviceLabel = device
+    first.capturePaused = source == .zoom
+    current.segments[0] = first
+    session = current
+  }
+
+  /// One divider when the port UID changes. A repeat of the same UID is ignored.
+  public mutating func noteInputPort(portUID: String, source: MeetingSource, device: String, at: Date, timeZone: TimeZone = TimeZone(secondsFromGMT: 0)!) -> MeetingStep {
+    let uid = portUID.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !uid.isEmpty else { return .none }
+    if uid == inputPortUID { return .none }
+    inputPortUID = uid
+    return signal(.sourceChanged(source, device: device), at: at, timeZone: timeZone)
   }
 
   public mutating func start(title: String, source: MeetingSource, device: String, at: Date) -> MeetingStep {
@@ -458,7 +484,7 @@ public struct MeetingNotes: Equatable, Sendable {
   - item
   DECISIONS:
   - item
-  Use the transcript only. Do not invent people or tasks.
+  Use the spoken lines only. Do not mention device switches, log markers, or timestamps. Do not invent people or tasks. If there is nothing to add, leave ACTIONS and DECISIONS empty.
   """
 
   public static func markdown(_ session: MeetingSession) -> String {
@@ -513,6 +539,160 @@ public enum MeetingArchive {
   public static func looksLikeAudio(_ data: Data) -> Bool {
     guard let text = String(data: data, encoding: .utf8)?.lowercased() else { return false }
     return text.contains("\"wav\"") || text.contains("\"audio\"") || text.hasPrefix("riff")
+  }
+}
+
+/// Route notifications during Bluetooth setup often repeat the same glasses port.
+/// Same port UID is never a switch. A different port is held until the notifications quiet down.
+/// Start Meeting returns before any audio work. Route changes during startup are ignored.
+public struct MeetingStartMachine: Equatable, Sendable {
+  public enum Phase: Equatable, Sendable {
+    case idle
+    case starting
+    case listening(String)
+    case failed(String)
+  }
+
+  public private(set) var phase: Phase = .idle
+  public private(set) var ignoredRoutes = 0
+
+  public init() {}
+
+  public mutating func tapStart() {
+    switch phase {
+    case .idle, .failed:
+      phase = .starting
+    case .starting, .listening:
+      break
+    }
+  }
+
+  public mutating func routeWhileStarting() {
+    if case .starting = phase { ignoredRoutes += 1 }
+  }
+
+  public mutating func captureReady(device: String) {
+    guard case .starting = phase else { return }
+    let name = device.trimmingCharacters(in: .whitespacesAndNewlines)
+    phase = .listening(name.isEmpty ? "microphone" : name)
+  }
+
+  public mutating func captureFailed(_ message: String) {
+    let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+    phase = .failed(text.isEmpty ? "The microphone didn't start." : text)
+  }
+}
+
+/// Speech request state. Buffers that arrive before the request is open are dropped, not crashed on.
+public struct MeetingSpeechPipe: Equatable, Sendable {
+  public private(set) var requestOpen = false
+  public private(set) var buffers = 0
+  public private(set) var live = ""
+  public private(set) var lines: [String] = []
+
+  public init() {}
+
+  public mutating func openRequest() { requestOpen = true }
+
+  public mutating func closeRequest() {
+    requestOpen = false
+  }
+
+  /// False when the buffer cannot be appended yet.
+  @discardableResult
+  public mutating func append(frames: Int) -> Bool {
+    guard requestOpen, frames > 0 else { return false }
+    buffers += 1
+    return true
+  }
+
+  public mutating func partial(_ text: String) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard requestOpen, !trimmed.isEmpty else { return }
+    live = trimmed
+  }
+
+  public mutating func commit() {
+    let trimmed = live.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    lines.append(trimmed)
+    live = ""
+  }
+}
+
+public struct RouteChangeGate: Equatable, Sendable {
+  public static let debounce: TimeInterval = 0.6
+  public private(set) var portUID: String = ""
+  public private(set) var stagedUID: String = ""
+  public private(set) var lastNotification: Date?
+
+  public init() {}
+
+  /// True only when the meeting should log a switch and restart capture once.
+  public mutating func note(uid: String, at: Date) -> Bool {
+    let uid = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !uid.isEmpty else { return false }
+    if uid == portUID {
+      stagedUID = ""
+      return false
+    }
+    if let last = lastNotification, at.timeIntervalSince(last) < Self.debounce {
+      stagedUID = uid
+      lastNotification = at
+      return false
+    }
+    lastNotification = at
+    portUID = uid
+    stagedUID = ""
+    return true
+  }
+
+  /// Commit a port that arrived inside the debounce window, once the window has passed.
+  public mutating func flush(at: Date) -> Bool {
+    guard !stagedUID.isEmpty, stagedUID != portUID else {
+      stagedUID = ""
+      return false
+    }
+    if let last = lastNotification, at.timeIntervalSince(last) < Self.debounce { return false }
+    portUID = stagedUID
+    stagedUID = ""
+    lastNotification = at
+    return true
+  }
+
+  public mutating func reset(uid: String) {
+    portUID = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+    stagedUID = ""
+    lastNotification = nil
+  }
+}
+
+/// Meeting capture takes the audio session exclusively so music and video pause.
+public enum MeetingAudioPolicy {
+  public static let mixesWithOthers = false
+  public static let ducksOthers = false
+  public static let notifiesOthersWhenMeetingEnds = true
+  /// Spoken lines only. Switch markers are not part of the transcript the notes model sees.
+  public static let emptyNotes = "No speech captured yet"
+  public static let audibleFloor: Float = 0.02
+  public static let silenceLimit: TimeInterval = 5
+
+  public static func interruptsOtherPlayback() -> Bool {
+    !mixesWithOthers && !ducksOthers && notifiesOthersWhenMeetingEnds
+  }
+
+  public static func spokenText(_ session: MeetingSession) -> String {
+    session.segments
+      .flatMap(\.lines)
+      .map { "\($0.speaker): \($0.text)" }
+      .joined(separator: "\n")
+  }
+
+  /// Nil when there is speech to summarize. Otherwise the placeholder, with no bullets.
+  public static func placeholderIfSilent(_ session: MeetingSession) -> MeetingNotes? {
+    let spoken = spokenText(session).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard spoken.isEmpty else { return nil }
+    return MeetingNotes(summary: emptyNotes, actionItems: [], decisions: [])
   }
 }
 

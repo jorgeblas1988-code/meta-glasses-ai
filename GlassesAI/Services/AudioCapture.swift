@@ -1,105 +1,163 @@
 import AVFoundation
 
 /// The only AVAudioEngine in the app. Conversation Assist, enrollment, and Meeting Transcript
-/// take turns on it. Stop always removes the tap and resets the engine so the next start
-/// reads a fresh HFP format instead of a stale 48 kHz graph.
-@MainActor
-final class AudioCapture {
+/// take turns on it. Engine work runs on one queue so the main thread can paint "Starting…"
+/// and so a tap is never installed twice or with a 0 Hz format.
+final class AudioCapture: @unchecked Sendable {
   static let shared = AudioCapture()
 
+  private let queue = DispatchQueue(label: "glassesai.audio-capture")
   private var engine = AVAudioEngine()
   private var tapInstalled = false
+  private var running = false
   private(set) var owner: CaptureOwner = .idle
   private let callbacks = AudioTapSink()
+  private let state = NSLock()
 
-  var isRunning: Bool { engine.isRunning }
+  var isRunning: Bool {
+    state.lock()
+    defer { state.unlock() }
+    return running
+  }
 
   func forceReset() {
-    removeTap()
-    if engine.isRunning { engine.stop() }
-    engine.reset()
-    owner = .idle
-    callbacks.clear()
+    queue.sync { self.resetOnQueue() }
   }
 
   func stop(owner: CaptureOwner) {
-    guard self.owner == owner else { return }
-    forceReset()
+    queue.sync {
+      guard self.owner == owner else { return }
+      self.resetOnQueue()
+    }
   }
 
   func start(
     owner: CaptureOwner,
     allowPhone: Bool,
     preferred: PreferredAudioDevice,
+    exclusive: Bool = false,
     onPCM: @escaping @Sendable ([Float], Double) -> Void,
     onSpeech: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
-    log: @escaping (String) -> Void
+    log: @escaping @Sendable (String) -> Void
   ) async throws {
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+      queue.async {
+        do {
+          try self.startOnQueue(
+            owner: owner,
+            allowPhone: allowPhone,
+            preferred: preferred,
+            exclusive: exclusive,
+            onPCM: onPCM,
+            onSpeech: onSpeech,
+            log: log
+          )
+          cont.resume()
+        } catch {
+          cont.resume(throwing: error)
+        }
+      }
+    }
+  }
+
+  private func startOnQueue(
+    owner: CaptureOwner,
+    allowPhone: Bool,
+    preferred: PreferredAudioDevice,
+    exclusive: Bool,
+    onPCM: @escaping @Sendable ([Float], Double) -> Void,
+    onSpeech: @escaping @Sendable (AVAudioPCMBuffer) -> Void,
+    log: @escaping @Sendable (String) -> Void
+  ) throws {
     if self.owner != .idle && self.owner != owner {
-      forceReset()
+      resetOnQueue()
     } else {
-      removeTap()
-      if engine.isRunning { engine.stop() }
-      engine.reset()
+      stopEngineOnQueue()
     }
     callbacks.set(onPCM: onPCM, onSpeech: onSpeech)
-    let snap = try AudioRoute.configureResilient(
-      allowPhoneFallback: allowPhone, preferred: preferred, log: { log($0) })
+    let snap: AudioRoute.Snapshot
+    if exclusive {
+      snap = try AudioRoute.configureForMeeting(allowPhoneFallback: allowPhone, preferred: preferred)
+      log("Meeting audio session is exclusive. Other playback is paused.")
+    } else {
+      snap = try AudioRoute.configureResilient(allowPhoneFallback: allowPhone, preferred: preferred, log: log)
+    }
     log("Route \(snap.summary)")
-    try await installWhenReady(log: log)
+    try installWhenReady(log: log)
     self.owner = owner
   }
 
-  private func installWhenReady(log: @escaping (String) -> Void) async throws {
-    let waits: [UInt64] = [0, 200, 400, 700, 1_000, 1_000]
+  /// Session is already active. Never installs a tap at 0 Hz, and never installs a second tap.
+  private func installWhenReady(log: @escaping @Sendable (String) -> Void) throws {
+    let waits: [TimeInterval] = [0, 0.2, 0.4, 0.7, 1.0, 1.0]
     var lastFormat = "none"
     for wait in waits {
-      if wait > 0 {
-        try? await Task.sleep(nanoseconds: wait * 1_000_000)
-      }
-      engine.reset()
+      if wait > 0 { Thread.sleep(forTimeInterval: wait) }
+      stopEngineOnQueue()
       let input = engine.inputNode
-      engine.prepare()
-      let hardware = input.inputFormat(forBus: 0)
       let output = input.outputFormat(forBus: 0)
-      let chosen = AudioStartup.isUsable(AudioStartup.Format(sampleRate: hardware.sampleRate, channels: Int(hardware.channelCount)))
-        ? hardware : output
-      lastFormat = "\(chosen.sampleRate) Hz, \(chosen.channelCount) ch"
-      guard AudioStartup.isUsable(AudioStartup.Format(sampleRate: chosen.sampleRate, channels: Int(chosen.channelCount))) else {
+      lastFormat = "\(output.sampleRate) Hz, \(output.channelCount) ch"
+      switch CaptureTap.plan(
+        outputSampleRate: output.sampleRate,
+        outputChannels: Int(output.channelCount),
+        tapInstalled: tapInstalled
+      ) {
+      case .wait:
         log("Waiting for a microphone format (saw \(lastFormat))")
         continue
-      }
-      do {
-        removeTap()
-        let sink = callbacks
-        // nil uses the node's format. Passing a cached 48 kHz format against 8/16 kHz HFP throws -50.
-        input.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
-          let rate = buffer.format.sampleRate
-          let floats = AudioCapture.floats(from: buffer)
-          sink.emit(floats: floats, rate: rate, buffer: buffer)
+      case .removeExisting:
+        removeTapOnQueue()
+        continue
+      case .install:
+        do {
+          let sink = callbacks
+          let format = output
+          input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            guard buffer.frameLength > 0, buffer.format.sampleRate > 0 else { return }
+            let rate = buffer.format.sampleRate
+            sink.emit(floats: AudioCapture.floats(from: buffer), rate: rate, buffer: buffer)
+          }
+          tapInstalled = true
+          engine.prepare()
+          try engine.start()
+          setRunning(true)
+          log("Microphone tap \(lastFormat)")
+          return
+        } catch {
+          let ns = error as NSError
+          log(AudioStartup.debugLine(domain: ns.domain, code: ns.code, description: ns.localizedDescription))
+          stopEngineOnQueue()
         }
-        tapInstalled = true
-        engine.prepare()
-        try engine.start()
-        log("Microphone tap \(lastFormat)")
-        return
-      } catch {
-        let ns = error as NSError
-        log(AudioStartup.debugLine(domain: ns.domain, code: ns.code, description: ns.localizedDescription))
-        removeTap()
-        engine.stop()
-        engine.reset()
       }
     }
     log("Microphone format never became valid (last \(lastFormat))")
     throw AudioCaptureError.microphoneFormat
   }
 
-  private func removeTap() {
-    if tapInstalled {
-      engine.inputNode.removeTap(onBus: 0)
-      tapInstalled = false
-    }
+  private func resetOnQueue() {
+    stopEngineOnQueue()
+    owner = .idle
+    callbacks.clear()
+  }
+
+  private func stopEngineOnQueue() {
+    removeTapOnQueue()
+    if engine.isRunning { engine.stop() }
+    engine.reset()
+    tapInstalled = false
+    setRunning(false)
+  }
+
+  private func removeTapOnQueue() {
+    guard tapInstalled else { return }
+    engine.inputNode.removeTap(onBus: 0)
+    tapInstalled = false
+  }
+
+  private func setRunning(_ value: Bool) {
+    state.lock()
+    running = value
+    state.unlock()
   }
 
   static func floats(from buffer: AVAudioPCMBuffer) -> [Float] {
@@ -148,6 +206,6 @@ private final class AudioTapSink: @unchecked Sendable {
 enum AudioCaptureError: LocalizedError {
   case microphoneFormat
   var errorDescription: String? {
-    "The microphone format didn't match the headset. Tap Start to try again, or use Reset audio settings."
+    "The microphone format wasn't ready. Tap Start meeting again."
   }
 }
