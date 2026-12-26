@@ -31,6 +31,12 @@ enum Keys {
   static let rememberTurns = "rememberTurns"
   static let punchListAutoStopMinutes = "punchListAutoStopMinutes"
   static let learnedWakeAliases = "learnedWakeAliases"
+  // Jarvis Bridge (iPhone -> Jarvis on the ROG Ally)
+  static let jarvisBridgeEnabled = "jarvisBridgeEnabled"
+  static let jarvisLanURL = "jarvisLanURL"
+  static let jarvisTailscaleURL = "jarvisTailscaleURL"
+  /// Always-Listening: keep wake-word listening on (and resume it after Push-to-Talk).
+  static let alwaysListening = "alwaysListening"
 }
 
 enum Defaults {
@@ -57,7 +63,9 @@ enum Defaults {
   static let imageDetail = "auto"
   static let searchWeb = true             // v1.1.6: Grok may search the web / X when a question needs live info
   static let requireOnDevice = true
-  static let allowPhoneMic = false
+  /// Jarvis Bridge: fall back to the iPhone mic/speaker automatically when no Bluetooth HFP
+  /// headset (Meta glasses or AirPods) is connected. Turn off to require the glasses mic.
+  static let allowPhoneMic = true
   static let keepScreenAwake = true
   static let playEarcon = true
   static let speechRate = 0.5          // AVSpeechUtteranceDefaultSpeechRate
@@ -67,6 +75,9 @@ enum Defaults {
   static let grokSpeechSpeed = GrokTTS.defaultSpeed
   static let rememberTurns = 4         // question/answer pairs
   static let punchListAutoStopMinutes = 60
+  static let jarvisLanURL = ""
+  static let jarvisTailscaleURL = ""
+  static let alwaysListening = false
 
   static func registerAll() {
     var d: [String: Any] = [
@@ -79,6 +90,8 @@ enum Defaults {
       Keys.voiceID: voiceID, Keys.voiceEngine: voiceEngine, Keys.grokVoiceID: grokVoiceID,
       Keys.grokSpeechSpeed: grokSpeechSpeed, Keys.rememberTurns: rememberTurns,
       Keys.punchListAutoStopMinutes: punchListAutoStopMinutes,
+      Keys.jarvisLanURL: jarvisLanURL, Keys.jarvisTailscaleURL: jarvisTailscaleURL,
+      Keys.alwaysListening: alwaysListening,
     ]
     for p in AIProvider.allCases {
       d[p.modelKey] = p.defaultModel
@@ -168,6 +181,15 @@ struct AppSettings {
   var grokSpeechSpeed: Double
   var rememberTurns: Int
   var punchListAutoStopMinutes: Int
+  /// nil = never changed by the user (bridge is on whenever a URL is configured).
+  var jarvisBridgeEnabledSetting: Bool?
+  var jarvisLanURL: String
+  var jarvisTailscaleURL: String
+  var alwaysListening: Bool
+
+  var jarvisBridgeActive: Bool {
+    JarvisBridge.isActive(enabledSetting: jarvisBridgeEnabledSetting, lanURL: jarvisLanURL, tailscaleURL: jarvisTailscaleURL)
+  }
 
   static func load(_ d: UserDefaults = .standard) -> AppSettings {
     AppSettings(
@@ -186,7 +208,7 @@ struct AppSettings {
       searchWeb: d.object(forKey: Keys.searchWeb) == nil ? Defaults.searchWeb : d.bool(forKey: Keys.searchWeb),
       imageDetail: d.string(forKey: Keys.imageDetail) ?? Defaults.imageDetail,
       requireOnDevice: d.bool(forKey: Keys.requireOnDevice),
-      allowPhoneMic: d.bool(forKey: Keys.allowPhoneMic),
+      allowPhoneMic: d.object(forKey: Keys.allowPhoneMic) == nil ? Defaults.allowPhoneMic : d.bool(forKey: Keys.allowPhoneMic),
       keepScreenAwake: d.bool(forKey: Keys.keepScreenAwake),
       playEarcon: d.bool(forKey: Keys.playEarcon),
       speechRate: Float(d.double(forKey: Keys.speechRate)),
@@ -202,6 +224,11 @@ struct AppSettings {
         let v = d.integer(forKey: Keys.punchListAutoStopMinutes)
         return v == 0 ? Defaults.punchListAutoStopMinutes : v
       }()
+      ,
+      jarvisBridgeEnabledSetting: d.object(forKey: Keys.jarvisBridgeEnabled) == nil ? nil : d.bool(forKey: Keys.jarvisBridgeEnabled),
+      jarvisLanURL: d.string(forKey: Keys.jarvisLanURL) ?? "",
+      jarvisTailscaleURL: d.string(forKey: Keys.jarvisTailscaleURL) ?? "",
+      alwaysListening: d.bool(forKey: Keys.alwaysListening)
     )
   }
 

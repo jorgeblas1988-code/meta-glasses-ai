@@ -9,6 +9,7 @@ struct ContentView: View {
   @State private var showPunchLists = false
   @State private var typedQuestion = ""
   @State private var typedPunch = ""
+  @AppStorage(Keys.alwaysListening) private var alwaysListening = Defaults.alwaysListening
 
   private var provider: AIProvider { AIProvider(rawValue: providerRaw) ?? .xai }
 
@@ -16,6 +17,7 @@ struct ContentView: View {
     NavigationStack {
       ScrollView {
         VStack(spacing: 16) {
+          jarvisCard
           providerCard
           glassesCard
           punchListCard
@@ -45,6 +47,40 @@ struct ContentView: View {
   }
 
   // MARK: Cards
+
+  /// Prominent Always-Listening toggle + Push-to-Talk button for Jarvis.
+  private var jarvisCard: some View {
+    card("Jarvis") {
+      Toggle(isOn: Binding(
+        get: { alwaysListening && assistant.state.isRunning || (alwaysListening && assistant.pushToTalkActive) },
+        set: { on in
+          alwaysListening = on
+          assistant.setAlwaysListening(on)
+        }
+      )) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Always-Listening").font(.headline)
+          Text("Wake word “Hey Jarvis” all the time. Turn off while listening to music on AirPods so they stay in high-quality playback.")
+            .font(.caption).foregroundStyle(.secondary)
+        }
+      }
+      Button {
+        assistant.startPushToTalk()
+      } label: {
+        Label(assistant.pushToTalkActive ? "Listening… ask Jarvis" : "Talk to Jarvis", systemImage: "mic.fill")
+          .frame(maxWidth: .infinity)
+      }
+      .buttonStyle(.borderedProminent)
+      .tint(.indigo)
+      .controlSize(.large)
+      .disabled(assistant.pushToTalkActive || assistant.punchListActive)
+      Text("Push-to-Talk captures one question without the wake phrase. Also available from the Action Button, Shortcuts, and Siri as “Talk to Jarvis”.")
+        .font(.footnote).foregroundStyle(.secondary)
+      if !assistant.audioSourceLabel.isEmpty {
+        Text("Last mic: \(assistant.audioSourceLabel)").font(.caption).foregroundStyle(.secondary)
+      }
+    }
+  }
 
   private var providerCard: some View {
     card("AI") {

@@ -95,6 +95,16 @@ final class AssistantCoordinator: ObservableObject {
   private var appPhase: ScenePhase = .active
   private var keepAliveTask = UIBackgroundTaskIdentifier.invalid
   private var rejectedKeyFingerprint: Int?
+  /// True while a Push-to-Talk ("Talk to Jarvis") single-utterance capture is in progress.
+  @Published private(set) var pushToTalkActive = false
+  /// True when the current/last captured question came from Push-to-Talk (sent as X-Jarvis-Push-To-Talk).
+  private var questionWasPushToTalk = false
+  /// Microphone source of the last captured question (glasses / AirPods / iPhone).
+  private var lastCaptureSource: JarvisAudioSource = .iphone
+  @Published private(set) var audioSourceLabel = ""
+  private var pushToTalkTimeout: Task<Void, Never>?
+  private var pushToTalkObserver: NSObjectProtocol?
+  private var routeGuard: AudioSessionRouteGuard?
 
   init(glasses: GlassesManager) {
     self.glasses = glasses
@@ -116,7 +126,23 @@ final class AssistantCoordinator: ObservableObject {
       return await self.transcribeBackgroundWakeClip(data, duration: duration)
     }
     observeAudioSession()
+    routeGuard = AudioSessionRouteGuard(
+      allowPhoneFallback: { AppSettings.load().allowPhoneMic },
+      isActive: { [weak self] in
+        guard let self else { return false }
+        return self.wantListening || self.pushToTalkActive || self.punchListActive
+      },
+      log: { [weak self] msg in self?.note("🔎 " + msg) })
+    routeGuard?.start()
+    pushToTalkObserver = NotificationCenter.default.addObserver(
+      forName: JarvisPushToTalkSignal.notification, object: nil, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in self?.handlePushToTalkSignal() }
+    }
     reloadLists()
+    if JarvisPushToTalkSignal.pending {
+      Task { @MainActor in self.handlePushToTalkSignal() }
+    }
     jb.startPollingIfNeeded()
     Task { await self.retryPendingUploads(speakResult: false) }
   }
@@ -177,6 +203,7 @@ final class AssistantCoordinator: ObservableObject {
     resumeListening = true
     resumeWakeWordAfterPunch = false
     wantListening = true
+    UserDefaults.standard.set(true, forKey: Keys.alwaysListening)
     state = .starting
     UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
     sessionTask = Task {
@@ -187,6 +214,9 @@ final class AssistantCoordinator: ObservableObject {
 
   func stop() {
     wantListening = false
+    UserDefaults.standard.set(false, forKey: Keys.alwaysListening)
+    pushToTalkActive = false
+    pushToTalkTimeout?.cancel()
     note("🔎 Listening stopped — you tapped Stop")
     if punchListActive {
       sessionTask = Task { await finishPunchList(spoken: punchStopSummary(), resumeWakeWord: false) }
@@ -255,6 +285,7 @@ final class AssistantCoordinator: ObservableObject {
       sessionTask = Task { await startListening(mode: .wakeWord) }
     }
     if phase == .active {
+      handlePushToTalkSignal()
       jb.sceneBecameActive()
       Task { await self.retryPendingUploads(speakResult: self.state.isRunning); await self.speakNewJBReplies() }
     }
@@ -424,6 +455,12 @@ final class AssistantCoordinator: ObservableObject {
 
   private func wakeCancelled() {
     if captureStarted { glasses.stopCamera(); captureStarted = false }
+    if pushToTalkActive {
+      pushToTalkActive = false
+      note("Push-to-Talk: nothing was said.")
+      Task { await self.resumeAfterTurn() }
+      return
+    }
     if punchListActive {
       state = .listening
       return
@@ -434,6 +471,9 @@ final class AssistantCoordinator: ObservableObject {
 
   private func questionHeard(_ raw: String) {
     questionEndedAt = Date()
+    lastCaptureSource = AudioRoute.currentSource()
+    questionWasPushToTalk = pushToTalkActive
+    pushToTalkTimeout?.cancel()
     let audio = listener.takeQuestionAudio()
     beginKeepAlive("answering")
     listener.stop(reason: "question captured, answering (it listens again afterwards)")
@@ -443,6 +483,13 @@ final class AssistantCoordinator: ObservableObject {
   /// Strips the wake phrase, optionally re-transcribes with Grok STT, and drops questions that are too short or garbled.
   private func finalizeAndHandle(_ raw: String, audio: (data: Data, duration: Double)?) async {
     settings = AppSettings.load()
+
+    if !punchListActive, let audio, settings.jarvisBridgeActive {
+      if await tryJarvisBridge(audio: audio, pushToTalk: questionWasPushToTalk) { return }
+    } else if !punchListActive, pushToTalkActive, audio == nil {
+      pushToTalkActive = false
+    }
+
     var question = WakeDetection.strip(raw, configuredPhrase: settings.wakePhrase, learnedNames: LearnedWakeAliasStore.names(for: settings.wakePhrase))
     if let audio, settings.transcribeWithGrok,
        let key = KeychainStore.get(account: AIProvider.xai.keychainAccount), !key.isEmpty {
@@ -465,6 +512,7 @@ final class AssistantCoordinator: ObservableObject {
     }
     question = question.trimmingCharacters(in: .whitespacesAndNewlines)
     note("🔎 Question captured (\(question.count) characters): “\(question.prefix(80))”")
+
 
     if !punchListActive, QuestionQuality.isTooShort(question) {
       let line = QuestionQuality.didntCatchLine(language: detectLanguage(question) ?? lastQuestionLanguage)
@@ -706,6 +754,19 @@ final class AssistantCoordinator: ObservableObject {
   private func speakAndResume(_ text: String) async {
     await speak(text)
     guard !Task.isCancelled, !audioInterrupted, state == .speaking else { return }
+    if pushToTalkActive || questionWasPushToTalk {
+      pushToTalkActive = false
+      questionWasPushToTalk = false
+      if !JarvisBridge.resumeWakeAfterPushToTalk(alwaysListening: AppSettings.load().alwaysListening) {
+        glasses.stopCamera()
+        AudioRoute.deactivate()
+        state = .off
+        note("Push-to-Talk finished — Always-Listening is off, idle (AirPods stay in high-quality playback)")
+        return
+      }
+      resumeListening = true
+      wantListening = true
+    }
     if !resumeListening {
       glasses.stopCamera()
       AudioRoute.deactivate()
@@ -1521,10 +1582,176 @@ final class AssistantCoordinator: ObservableObject {
     guard !Task.isCancelled, !audioInterrupted else { return }
     if punchListActive {
       await startListening(mode: .utterance)
-    } else if resumeListening {
+    } else if resumeListening && wantListening {
       await startListening(mode: .wakeWord)
     } else {
       state = .off
     }
+  }
+
+  // MARK: - Always-Listening + Push-to-Talk
+
+  /// Always-Listening toggle. On: start wake-word listening. Off: stop listening and release the
+  /// audio session so AirPods can play music at full (A2DP) quality.
+  func setAlwaysListening(_ on: Bool) {
+    UserDefaults.standard.set(on, forKey: Keys.alwaysListening)
+    if on {
+      if !state.isRunning { start() }
+    } else if !pushToTalkActive {
+      if state.isRunning || wantListening { stop() }
+    }
+  }
+
+  private func handlePushToTalkSignal() {
+    guard JarvisPushToTalkSignal.consume() else { return }
+    startPushToTalk()
+  }
+
+  /// Captures ONE utterance without requiring the wake phrase.
+  func startPushToTalk() {
+    if punchListActive {
+      note("Push-to-Talk ignored — a punch list is in progress")
+      return
+    }
+    if pushToTalkActive { return }
+    settings = AppSettings.load()
+    sessionTask?.cancel()
+    speaker.stop()
+    if listener.phase != .stopped { listener.stop(reason: "Push-to-Talk") }
+    pushToTalkActive = true
+    questionWasPushToTalk = true
+    resumeListening = settings.alwaysListening
+    state = .heardWake
+    beginKeepAlive("push-to-talk")
+    note("🎙️ Push-to-Talk — listening for one question (no wake phrase needed)")
+    sessionTask = Task {
+      do {
+        try await listener.start(config: .init(
+          wakePhrase: settings.wakePhrase,
+          startPhrases: [],
+          localeID: settings.localeID,
+          silenceTimeout: settings.silenceTimeout,
+          requireOnDevice: settings.requireOnDevice,
+          allowPhoneFallback: settings.allowPhoneMic,
+          mode: .utterance,
+          requireWakePhrase: false,
+          learnedNames: LearnedWakeAliasStore.names(for: settings.wakePhrase)))
+        let src = AudioRoute.currentSource()
+        audioSourceLabel = src.label
+        note("🎙️ Push-to-Talk mic: \(src.label) (\(src.rawValue)) — \(listener.routeSummary)")
+        if settings.playEarcon {
+          AudioRoute.prepareForPlayback(allowPhoneFallback: settings.allowPhoneMic)
+          Earcon.playListening()
+        }
+      } catch {
+        pushToTalkActive = false
+        note("⚠️ Push-to-Talk couldn't start: \(error.localizedDescription)")
+        await resumeAfterTurn()
+        return
+      }
+      pushToTalkTimeout?.cancel()
+      pushToTalkTimeout = Task { [weak self] in
+        try? await Task.sleep(nanoseconds: 10_000_000_000)
+        guard let self, !Task.isCancelled, self.pushToTalkActive else { return }
+        // Nothing said within 10 s: give up this Push-to-Talk.
+        if self.listener.phase == .listening {
+          self.listener.stop(reason: "Push-to-Talk timed out")
+          self.pushToTalkActive = false
+          self.note("Push-to-Talk: no speech heard within 10 s.")
+          await self.resumeAfterTurn()
+        }
+      }
+    }
+  }
+
+  /// Returns to wake listening if Always-Listening is on, otherwise goes idle and releases audio.
+  private func resumeAfterTurn() async {
+    pushToTalkActive = false
+    questionWasPushToTalk = false
+    if AppSettings.load().alwaysListening || (wantListening && resumeListening && !pushToTalkIdlePreferred()) {
+      wantListening = true
+      try? await Task.sleep(nanoseconds: 300_000_000)
+      await startListening(mode: .wakeWord)
+    } else {
+      AudioRoute.deactivate()
+      state = .off
+    }
+  }
+
+  private func pushToTalkIdlePreferred() -> Bool { !AppSettings.load().alwaysListening }
+
+  // MARK: - Jarvis Bridge
+
+  /// Sends the captured question WAV to Jarvis on the Ally. Returns true when the exchange was
+  /// handled (reply played, or deliberately silent). Returns false to fall back to the Grok loop.
+  private func tryJarvisBridge(audio: (data: Data, duration: Double), pushToTalk: Bool) async -> Bool {
+    state = .thinking
+    let source = lastCaptureSource
+    audioSourceLabel = source.label
+    note(String(format: "🛰️ Jarvis Bridge: sending %.1f s of audio (%@, push-to-talk %@)…",
+                audio.duration, source.rawValue, pushToTalk ? "true" : "false"))
+    let (outcome, via) = await JarvisBridgeClient.shared.sendVoice(
+      wav: audio.data, source: source, pushToTalk: pushToTalk,
+      lanURL: settings.jarvisLanURL, tailscaleURL: settings.jarvisTailscaleURL,
+      token: JarvisBridgeClient.savedToken)
+    guard !Task.isCancelled, !audioInterrupted else { return true }
+    let route = via?.rawValue ?? "—"
+    switch outcome {
+    case .speak(let reply):
+      lastQuestion = reply.transcript.isEmpty ? lastQuestion : reply.transcript
+      lastAnswer = reply.replyText
+      let sim = reply.speakerSimilarity.map { String(format: "%.2f", $0) } ?? "n/a"
+      note("🛰️ Jarvis (\(route)) heard: “\(reply.transcript.prefix(120))”")
+      note("🛰️ Jarvis (\(route)) reply: “\(reply.replyText.prefix(160))” • speaker similarity \(sim)")
+      state = .speaking
+      var played = false
+      if let wav = reply.audioWAV {
+        AudioRoute.prepareForPlayback(allowPhoneFallback: settings.allowPhoneMic)
+        played = await speaker.playWAV(wav)
+      }
+      if !played, !reply.replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        await speak(reply.replyText)
+      } else if !played {
+        state = .speaking
+      }
+      await resumeAfterSpokenTurn()
+      return true
+    case .ignoredSpeaker:
+      note("🛰️ Jarvis (\(route)): speaker not recognized — ignored quietly")
+      lastAnswer = ""
+      await resumeAfterSpokenTurn()
+      return true
+    case .empty:
+      note("🛰️ Jarvis (\(route)): empty utterance — back to listening")
+      await resumeAfterSpokenTurn()
+      return true
+    case .fallback(let why):
+      note("🛰️ Jarvis Bridge unavailable (\(why)) — using the built-in Grok voice loop")
+      return false
+    }
+  }
+
+  /// Same resume rules as speakAndResume, for turns that may not have spoken anything.
+  private func resumeAfterSpokenTurn() async {
+    guard !Task.isCancelled, !audioInterrupted else { return }
+    if pushToTalkActive || questionWasPushToTalk {
+      pushToTalkActive = false
+      questionWasPushToTalk = false
+      if !JarvisBridge.resumeWakeAfterPushToTalk(alwaysListening: AppSettings.load().alwaysListening) {
+        glasses.stopCamera()
+        AudioRoute.deactivate()
+        state = .off
+        return
+      }
+      wantListening = true
+      resumeListening = true
+    }
+    if !resumeListening && !wantListening {
+      AudioRoute.deactivate()
+      state = .off
+      return
+    }
+    try? await Task.sleep(nanoseconds: 400_000_000)
+    await startListening(mode: punchListActive ? .utterance : .wakeWord)
   }
 }

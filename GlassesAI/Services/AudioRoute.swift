@@ -23,6 +23,7 @@ enum AudioRoute {
     var glassesInputActive: Bool
     var glassesConnected: Bool
     var reroutedFromSpeaker = false
+    var source: JarvisAudioSource = .iphone
     var summary: String { "in: \(inputName) • out: \(outputName)" }
     var outputIsPhoneSpeaker: Bool { AudioOutputGuard.isBuiltInSpeaker(portType: outputType) }
   }
@@ -37,7 +38,7 @@ enum AudioRoute {
   }
 
   @discardableResult
-  static func configure(allowPhoneFallback: Bool) throws -> Snapshot {
+  static func configure(allowPhoneFallback: Bool = true) throws -> Snapshot {
     let session = AVAudioSession.sharedInstance()
     let glassesHFP = session.availableInputs?.contains(where: { $0.portType == .bluetoothHFP }) ?? false
     try session.setCategory(.playAndRecord, mode: .default, options: options(allowPhoneFallback: allowPhoneFallback, glassesHFPAvailable: glassesHFP))
@@ -55,13 +56,13 @@ enum AudioRoute {
 
   /// Call just before a chime or TTS so a camera-stream / category change can't leave us on the phone speaker.
   @discardableResult
-  static func prepareForPlayback(allowPhoneFallback: Bool) -> Snapshot {
+  static func prepareForPlayback(allowPhoneFallback: Bool = true) -> Snapshot {
     (try? reassert(allowPhoneFallback: allowPhoneFallback, reason: "prepare for playback")) ?? snapshot()
   }
 
   /// Re-apply the HFP input and clear any speaker override. Safe to call after the glasses camera stream stops.
   @discardableResult
-  static func reassert(allowPhoneFallback: Bool, reason: String) throws -> Snapshot {
+  static func reassert(allowPhoneFallback: Bool = true, reason: String) throws -> Snapshot {
     let session = AVAudioSession.sharedInstance()
     let glassesHFP = session.availableInputs?.contains(where: { $0.portType == .bluetoothHFP }) ?? false
     try session.setCategory(.playAndRecord, mode: .default, options: options(allowPhoneFallback: allowPhoneFallback, glassesHFPAvailable: glassesHFP))
@@ -81,9 +82,30 @@ enum AudioRoute {
   }
 
   private static func preferGlassesHFP(_ session: AVAudioSession) throws {
-    if let hfp = session.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) {
+    if let hfp = preferredHFPInput(session) {
       try session.setPreferredInput(hfp)
+    } else if session.preferredInput != nil {
+      // No Bluetooth headset any more: clear a stale HFP preference so the iPhone mic is used.
+      try? session.setPreferredInput(nil)
     }
+  }
+
+  /// The Bluetooth HFP input to use: Meta glasses first when several are available, otherwise
+  /// AirPods / another Bluetooth headset. Nil when no HFP headset is connected (iPhone mic).
+  private static func preferredHFPInput(_ session: AVAudioSession) -> AVAudioSessionPortDescription? {
+    let hfp = (session.availableInputs ?? []).filter { $0.portType == .bluetoothHFP }
+    if let glasses = hfp.first(where: { AudioOutputGuard.isGlassesName($0.portName) }) { return glasses }
+    return hfp.first
+  }
+
+  /// Source tag for Jarvis: "ios-glasses", "ios-airpods" or "ios-iphone".
+  static func currentSource() -> JarvisAudioSource {
+    let route = AVAudioSession.sharedInstance().currentRoute
+    let input = route.inputs.first
+    let output = route.outputs.first
+    return AudioOutputGuard.jarvisSource(
+      inputName: input?.portName ?? "", inputType: input?.portType.rawValue ?? "",
+      outputName: output?.portName ?? "", outputType: output?.portType.rawValue ?? "")
   }
 
   static func snapshot() -> Snapshot {
@@ -102,11 +124,68 @@ enum AudioRoute {
       inputType: input?.portType.rawValue ?? "",
       outputType: output?.portType.rawValue ?? "",
       glassesInputActive: glassesIn,
-      glassesConnected: glassesIn || glassesOut || glassesAvailable
+      glassesConnected: glassesIn || glassesOut || glassesAvailable,
+      source: currentSource()
     )
   }
 
   static func deactivate() {
     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+  }
+}
+
+/// Watches audio interruptions (phone calls, Siri) and route changes (AirPods / glasses connect or
+/// disconnect) and re-asserts the Bluetooth HFP route, or the iPhone mic/speaker fallback, when
+/// listening should be active. The listener rebuilds its own mic tap on route changes; this guard
+/// covers the gaps while the assistant is thinking or speaking.
+@MainActor
+final class AudioSessionRouteGuard {
+  private var observers: [NSObjectProtocol] = []
+  private let allowPhoneFallback: () -> Bool
+  private let isActive: () -> Bool
+  private let log: (String) -> Void
+
+  init(allowPhoneFallback: @escaping () -> Bool, isActive: @escaping () -> Bool, log: @escaping (String) -> Void) {
+    self.allowPhoneFallback = allowPhoneFallback
+    self.isActive = isActive
+    self.log = log
+  }
+
+  func start() {
+    guard observers.isEmpty else { return }
+    let nc = NotificationCenter.default
+    let session = AVAudioSession.sharedInstance()
+    observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) { [weak self] note in
+      let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
+      let reason = AVAudioSession.RouteChangeReason(rawValue: raw)
+      Task { @MainActor in self?.routeChanged(reason) }
+    })
+    observers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] note in
+      guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+            let type = AVAudioSession.InterruptionType(rawValue: raw), type == .ended else { return }
+      let opts = AVAudioSession.InterruptionOptions(rawValue: note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+      let shouldResume = opts.contains(.shouldResume)
+      Task { @MainActor in self?.interruptionEnded(shouldResume: shouldResume) }
+    })
+  }
+
+  private func routeChanged(_ reason: AVAudioSession.RouteChangeReason?) {
+    guard isActive() else { return }
+    switch reason {
+    case .newDeviceAvailable?, .oldDeviceUnavailable?, .noSuitableRouteForCategory?, .routeConfigurationChange?:
+      reassert(why: "audio route changed")
+    default:
+      break
+    }
+  }
+
+  private func interruptionEnded(shouldResume: Bool) {
+    guard shouldResume || isActive() else { return }
+    reassert(why: "audio interruption ended")
+  }
+
+  private func reassert(why: String) {
+    let snap = AudioRoute.prepareForPlayback(allowPhoneFallback: allowPhoneFallback())
+    log("\(why) — route re-asserted: \(snap.summary) • source \(snap.source.rawValue)")
   }
 }

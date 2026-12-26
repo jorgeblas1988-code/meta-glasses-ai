@@ -34,6 +34,13 @@ struct SettingsView: View {
   @State private var jbScannerError: String?
   @State private var showWakeTrainer = false
   @State private var learnedNames: [String] = []
+  @AppStorage(Keys.jarvisBridgeEnabled) private var jarvisBridgeEnabled = true
+  @AppStorage(Keys.jarvisLanURL) private var jarvisLanURL = Defaults.jarvisLanURL
+  @AppStorage(Keys.jarvisTailscaleURL) private var jarvisTailscaleURL = Defaults.jarvisTailscaleURL
+  @State private var jarvisTokenDraft = ""
+  @State private var jarvisTokenSaved = KeychainStore.hasValue(account: JarvisBridgeClient.tokenAccount)
+  @State private var jarvisTestResult = ""
+  @State private var jarvisTesting = false
 
   private var punchAutoStop: Binding<Double> {
     Binding(
@@ -226,9 +233,53 @@ struct SettingsView: View {
             .font(.footnote).foregroundStyle(.secondary)
         }
 
+        Section("Jarvis Bridge (ROG Ally)") {
+          Toggle("Send questions to Jarvis on the Ally", isOn: $jarvisBridgeEnabled)
+          TextField("LAN URL (e.g. http://192.168.1.20:8765)", text: $jarvisLanURL)
+            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+          TextField("Tailscale URL (e.g. http://100.x.y.z:8765)", text: $jarvisTailscaleURL)
+            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+          SecureField(jarvisTokenSaved ? "Bearer token saved — type to replace" : "Bearer token (optional)", text: $jarvisTokenDraft)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+          HStack {
+            Button("Save token") {
+              do {
+                try KeychainStore.set(jarvisTokenDraft, account: JarvisBridgeClient.tokenAccount)
+                jarvisTokenDraft = ""
+                jarvisTokenSaved = KeychainStore.hasValue(account: JarvisBridgeClient.tokenAccount)
+              } catch { jarvisTestResult = "Couldn't save token: \(error.localizedDescription)" }
+            }
+            .disabled(jarvisTokenDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+            if jarvisTokenSaved {
+              Button("Remove token", role: .destructive) {
+                KeychainStore.delete(account: JarvisBridgeClient.tokenAccount)
+                jarvisTokenSaved = false
+              }
+            }
+          }
+          .buttonStyle(.bordered)
+          Button(jarvisTesting ? "Testing…" : "Test Ally Connection") {
+            jarvisTesting = true
+            jarvisTestResult = ""
+            let lan = jarvisLanURL, ts = jarvisTailscaleURL
+            let token = jarvisTokenDraft.trimmingCharacters(in: .whitespaces).isEmpty
+              ? JarvisBridgeClient.savedToken : jarvisTokenDraft
+            Task {
+              let r = await JarvisBridgeClient.shared.probeHealth(lanURL: lan, tailscaleURL: ts, token: token)
+              if let report = r.report { jarvisTestResult = "✅ " + report.summary }
+              else { jarvisTestResult = "❌ Ally not reachable — " + r.failures.joined(separator: "; ") }
+              jarvisTesting = false
+            }
+          }
+          .disabled(jarvisTesting)
+          if !jarvisTestResult.isEmpty { Text(jarvisTestResult).font(.footnote) }
+          Text("Tries the LAN URL first (about 1.5 s), then Tailscale (about 2 s), so it works on home Wi-Fi and over cellular. If the Ally can't be reached, questions fall back to the built-in Grok voice loop. The token is stored in the Keychain.")
+            .font(.footnote).foregroundStyle(.secondary)
+        }
+
         Section("Behavior") {
           Toggle("Keep screen awake while listening (Q&A only; punch list lets the screen lock)", isOn: $keepScreenAwake)
-          Toggle("Allow phone mic/speaker fallback (testing)", isOn: $allowPhoneMic)
+          Toggle("Use iPhone mic/speaker when no glasses or AirPods are connected", isOn: $allowPhoneMic)
         }
 
         Section("System prompt") {

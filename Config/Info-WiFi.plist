@@ -51,7 +51,7 @@
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>Needed to connect to your Meta AI glasses.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>This lets your phone find and connect to your glasses over Wi-Fi.</string>
+	<string>This lets your phone find and connect to your glasses over Wi-Fi, and reach Jarvis on your ROG Ally on your local network.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_bonjour._tcp</string>
@@ -84,5 +84,14 @@
 		<string>bluetooth-peripheral</string>
 		<string>audio</string>
 	</array>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>

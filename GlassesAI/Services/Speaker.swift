@@ -39,6 +39,34 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegat
     await speakWithIPhone(cleaned, voiceID: settings.voiceID, rate: settings.speechRate, localeID: phoneLocale)
   }
 
+  /// Plays a WAV reply returned by Jarvis on the Ally (already routed by AudioRoute.prepareForPlayback).
+  /// Returns false if the data can't be played, so the caller can speak the reply text instead.
+  func playWAV(_ data: Data) async -> Bool {
+    stop()
+    cancelled = false
+    guard data.count > 44 else { return false }
+    var started = false
+    await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+      continuation = c
+      do {
+        let p = try AVAudioPlayer(data: data)
+        p.delegate = self
+        p.prepareToPlay()
+        player = p
+        if p.play() {
+          started = true
+        } else {
+          player = nil
+          finish()
+        }
+      } catch {
+        player = nil
+        finish()
+      }
+    }
+    return started && !cancelled
+  }
+
   func stop() {
     cancelled = true
     if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
